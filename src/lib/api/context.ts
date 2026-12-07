@@ -108,8 +108,8 @@ export async function authorize(req: NextRequest, permission: Permission | 'plat
         if (permission && !context.isPlatformAdmin && !can(context.actorRole, permission)) {
             return deny(403, 'Forbidden', `Your role (${context.actorRole}) does not allow this action.`);
         }
-        // Branch and assignments of Staff can change while they are signed in
-        if (context.actorRole === 'Staff' && !context.isPlatformAdmin) {
+        // Branch and assignments of Staff and Instructors can change while they are signed in
+        if ((context.actorRole === 'Staff' || context.actorRole === 'Instructor') && !context.isPlatformAdmin) {
             const member = await staffMembership(context.tenantId, context.actorId);
             context.restrictedBranchId = member?.branchId ?? null;
             context.branchId = context.restrictedBranchId ?? requestedBranch(req);

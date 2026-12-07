@@ -12,6 +12,7 @@ import { assessConsumption, transferDay } from '@/lib/billing/fee-consumption';
 import { parseDate, resolveFeePlanForCourse } from '@/lib/billing/fee-plans';
 import { parseFeePlanInput } from '@/lib/billing/fee-plans';
 import { executeCourseTransfer, listTransfers, type TransferResult, type TransferSummary } from '@/lib/billing/course-transfer';
+import { ensureStudentIdCard, syncIdCardOnStudentChange } from '@/lib/academics/id-cards';
 import { generateReceiptNumber } from '@/lib/billing/fee-installments';
 import { calculateStudentCourseProgress } from '@/lib/academics/course-completion';
 import {
@@ -771,6 +772,10 @@ export async function POST(req: NextRequest) {
                 ]
             );
 
+            await ensureStudentIdCard(context.tenantId, studentId, context.actorId, { mode: 'auto' }).catch(err => {
+                console.error('Auto ID card generation after enrollment failed:', err);
+            });
+
             return ok(context, {
                 success: true,
                 message: `Successfully enrolled ${student.first_name} ${student.last_name} in ${batch.course_title} (${batch.name}).`,
@@ -1044,6 +1049,10 @@ export async function POST(req: NextRequest) {
                     .filter(k => k in reviewed && (reviewed[k] ?? null) !== (done.summary[k] ?? null)) : [];
                 if (changed.length > 0) throw billingError('conflict', 'The fee position has changed since it was reviewed. Review the transfer again.');
                 return done;
+            });
+
+            await syncIdCardOnStudentChange(context.tenantId, studentId, context.actorId).catch(err => {
+                console.error('ID card sync after course transfer failed:', err);
             });
 
             const next = result.feePlanStatus === 'pending' ? ' Finance can now review the credit and create the new fee plan.' : '';
@@ -1596,6 +1605,12 @@ export async function POST(req: NextRequest) {
             }
         }
 
+        if (result?.studentId && batchId) {
+            await ensureStudentIdCard(context.tenantId, result.studentId, context.actorId, { mode: 'auto' }).catch(err => {
+                console.error('Auto ID card generation after student creation failed:', err);
+            });
+        }
+
         return ok(context, { ...result, credentials: guardianCredentials }, 201);
     } catch (err) {
         return fail(err, context, req);
@@ -1916,6 +1931,10 @@ export async function PUT(req: NextRequest) {
                 })
             ]
         );
+
+        await syncIdCardOnStudentChange(context.tenantId, studentId, context.actorId).catch(err => {
+            console.error('ID card sync after student update failed:', err);
+        });
 
         return ok(context, { success: true, student: updateRes[0] });
     } catch (err) {

@@ -198,6 +198,10 @@ function buildCardNumber(slug: string, enrollmentNumber: string, version: number
     return version > 1 ? `IDC-${cleanSlug}-${cleanEnr}-V${version}` : `IDC-${cleanSlug}-${cleanEnr}`;
 }
 
+/**
+ * Automatically or manually creates/updates the student's primary Digital ID Card.
+ * Prevents duplicate active cards and keeps cards Pending if required details (like photo) are missing.
+ */
 export async function ensureStudentIdCard(
     tenantId: string,
     studentId: string,
@@ -249,6 +253,7 @@ export async function ensureStudentIdCard(
         const nextStatus: IdCardStatus = ctx.missingFields.length === 0 ? 'active' : 'pending';
 
         if (mode !== 'replace' && currentCard) {
+            // Update existing card in place (prevent duplicate active/pending cards)
             const preservedStatus = currentCard.status === 'suspended' ? 'suspended' : nextStatus;
             await tx.query(
                 `UPDATE academics.student_id_cards
@@ -334,7 +339,10 @@ export async function ensureStudentIdCard(
     return { card: cards[0] ?? null, created: cardId.created };
 }
 
-export async function syncIdCardOnStudentChange(tenantId: string, studentId: string, _actorId: string | null) {
+/**
+ * Syncs existing ID card when student profile, photo, transfer, or withdrawal status changes.
+ */
+export async function syncIdCardOnStudentChange(tenantId: string, studentId: string, actorId: string | null) {
     const [existing] = await query<{ card_id: string; status: string }>(
         `SELECT card_id, status FROM academics.student_id_cards
          WHERE tenant_id = $1 AND student_id = $2 AND status NOT IN ('replaced', 'revoked')

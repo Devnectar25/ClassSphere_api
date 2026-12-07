@@ -10,6 +10,10 @@ import {
     type StudentIdCardRecord,
 } from '@/lib/academics/id-cards';
 
+/**
+ * Digital Student ID Card Management API
+ * Supports Academy Admin/Staff/Instructor management and Guardian/Student scoped access.
+ */
 export async function GET(req: NextRequest) {
     const context = await authorize(req, null);
     if (context instanceof Response) return context;
@@ -19,6 +23,7 @@ export async function GET(req: NextRequest) {
         const studentId = sp.get('studentId') || undefined;
         const includeHistory = sp.get('history') === 'true';
 
+        // Guardian can only view cards of their linked children
         if (context.actorRole === 'Guardian') {
             const linked = await query<{ student_id: string }>(
                 `SELECT l.student_id
@@ -39,6 +44,7 @@ export async function GET(req: NextRequest) {
             return ok(context, { cards });
         }
 
+        // Staff / Instructor / Branch-scoped / Admin access
         const allowedSet = await studentIdsInScope(context);
         if (studentId) {
             await requireStudentInScope(context, studentId);

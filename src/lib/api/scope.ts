@@ -22,37 +22,49 @@ export function readAssignments(value: unknown): StaffAssignments {
     return { courseIds: strings(v.courseIds), batchIds: strings(v.batchIds) };
 }
 
-/** Current branch and assignments of a Staff account; read on every request so that changes apply at once. */
+/** Current branch and assignments of a Staff or Instructor account; read on every request so that changes apply at once. */
 export async function staffMembership(tenantId: string, userId: string): Promise<{ branchId: string | null; assignments: StaffAssignments } | null> {
     const [row] = await query<{ branch_id: string | null; assignments: unknown }>(
         `SELECT branch_id, profile->'assignments' AS assignments FROM tenant.memberships
-         WHERE tenant_id = $1 AND user_id = $2 AND role = 'Staff' AND is_active ORDER BY created_at DESC LIMIT 1`, [tenantId, userId]);
+         WHERE tenant_id = $1 AND user_id = $2 AND role IN ('Staff', 'Instructor') AND is_active ORDER BY created_at DESC LIMIT 1`, [tenantId, userId]);
     return row ? { branchId: row.branch_id, assignments: readAssignments(row.assignments) } : null;
 }
 
 const scopes = new WeakMap<RequestContext, Promise<StaffScope | null>>();
 
-/** Courses and batches a Staff user may reach; null when the user is not limited to assignments. */
+/** Courses and batches a Staff or Instructor user may reach; null when the user is not limited to assignments. */
 export function staffScope(context: RequestContext): Promise<StaffScope | null> {
-    if (context.actorRole !== 'Staff' || context.isPlatformAdmin) return Promise.resolve(null);
+    if ((context.actorRole !== 'Staff' && context.actorRole !== 'Instructor') || context.isPlatformAdmin) return Promise.resolve(null);
     let scope = scopes.get(context);
     if (!scope) scopes.set(context, scope = loadScope(context));
     return scope;
 }
 
 async function loadScope(context: RequestContext): Promise<StaffScope | null> {
+    const isInstructor = context.actorRole === 'Instructor';
     const member = await staffMembership(context.tenantId, context.actorId);
-    if (!member) return { branchId: null, batchIds: [], courseIds: [] };
-    const { branchId, assignments } = member;
-    if (!branchId && assignments.courseIds.length === 0 && assignments.batchIds.length === 0) return null;
+    const branchId = member?.branchId ?? null;
+    const assignments = member?.assignments ?? { courseIds: [], batchIds: [] };
 
-    const batches = await query<{ batch_id: string; course_id: string }>(
-        `SELECT batch_id, course_id FROM academics.batches WHERE tenant_id = $1 AND ($2::uuid IS NULL OR branch_id = $2::uuid)`, [context.tenantId, branchId]);
-    const chosen = batches.filter(b => assignments.batchIds.includes(b.batch_id));
+    if (!isInstructor && !member) return { branchId: null, batchIds: [], courseIds: [] };
+    if (!isInstructor && !branchId && assignments.courseIds.length === 0 && assignments.batchIds.length === 0) return null;
+
+    const batches = await query<{ batch_id: string; course_id: string; instructor_user_id: string | null }>(
+        `SELECT batch_id, course_id, instructor_user_id FROM academics.batches WHERE tenant_id = $1 AND ($2::uuid IS NULL OR branch_id = $2::uuid)`,
+        [context.tenantId, branchId]);
+
+    const assignedBatchIds = new Set(assignments.batchIds);
+    if (isInstructor) {
+        for (const b of batches) {
+            if (b.instructor_user_id === context.actorId) assignedBatchIds.add(b.batch_id);
+        }
+    }
+
+    const chosen = batches.filter(b => assignedBatchIds.has(b.batch_id));
     // A course without a chosen batch means all of its batches
     const narrowed = new Set(chosen.map(b => b.course_id));
     const allowed = [...chosen, ...batches.filter(b => assignments.courseIds.includes(b.course_id) && !narrowed.has(b.course_id))];
-    const courses = await query<{ course_id: string }>(
+    const courses = assignments.courseIds.length === 0 ? [] : await query<{ course_id: string }>(
         `SELECT course_id FROM academics.courses
          WHERE tenant_id = $1 AND course_id::text = ANY($2::text[]) AND ($3::uuid IS NULL OR branch_id IS NULL OR branch_id = $3::uuid)`,
         [context.tenantId, assignments.courseIds, branchId]);

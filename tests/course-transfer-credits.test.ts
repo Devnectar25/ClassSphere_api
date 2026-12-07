@@ -1439,7 +1439,7 @@ test('a scheduled test reaches the parent portal of the batch it is for, without
     const guardian = await callFn<Json>('academics.fn_guardian_create', tenantId, 'Test', 'Parent', 'Parent', '9876500009', `g${++counter}@example.com`, [s], users.TenantAdmin);
     const day = (o: number) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(Date.now() + o * 864e5));
     const schedule = async (batchId: string, title: string, o: number, subjectId = algebra): Promise<string> =>
-        (await must(call(testsApi.POST, 'POST', 'TenantAdmin', { body: { batchId, title, testType: 'Mid Term', testDate: day(o), subjects: [{ subjectId, maxMarks: 50 }] } }))).testId;
+        (await must(call(testsApi.POST, 'POST', 'TenantAdmin', { body: { batchId, title, testType: 'Mid Term', testDate: day(o), startTime: '10:00', endTime: '11:00', subjects: [{ subjectId, maxMarks: 50 }] } }))).testId;
     const ward = async () => (await must(call(portal.GET, 'GET', 'TenantAdmin', { search: `?guardianId=${guardian.guardianId}` }))).wards[0];
     const listed = async () => (await ward()).scheduledTests.map((t: Json) => [t.title, t.state]);
 
@@ -1462,6 +1462,7 @@ test('a scheduled test reaches the parent portal of the batch it is for, without
     await query(`UPDATE academics.enrollments SET status = 'enrolled', enrolled_at = now() - interval '10 days' WHERE student_id = $1`, [s]);
     assert.deepEqual(await listed(), [['Before joining', 'awaiting_results'], ['Today', 'upcoming'], ['Later', 'upcoming']]);
 
+    await query(`UPDATE academics.tests SET status = 'completed' WHERE test_id = $1`, [later]);
     await must(call(testReport.PUT, 'PUT', 'TenantAdmin', { body: { testId: later, results: [{ studentId: s, subjectId: algebra, marks: 41.25 }] } }));
     let w = await ward();
     assert.equal(w.scheduledTests.find((t: Json) => t.testId === later).state, 'awaiting_results');

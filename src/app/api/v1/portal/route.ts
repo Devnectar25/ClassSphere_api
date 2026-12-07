@@ -5,6 +5,7 @@ import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { staffScope, studentIdsInScope } from '@/lib/api/scope';
 import { scheduledTests } from '@/lib/portal-tests';
+import { listStudentIdCards, type StudentIdCardRecord } from '@/lib/academics/id-cards';
 import {
     getStudentCourseFeeBreakdown,
     captureFeePaymentOrder,
@@ -43,6 +44,7 @@ interface Household {
         creditBalance?: number;
         enrollmentNumber?: string;
         courses?: StudentCourseBreakdown[];
+        idCard?: StudentIdCardRecord | null;
         invoices: Array<{
             id: string;
             invoiceNumber: string;
@@ -256,9 +258,19 @@ async function loadHousehold(context: RequestContext, guardianId: string | null)
     }
     const scope = await staffScope(context);
 
-    // Enrich wards with structured course fee breakdowns
+    // Enrich wards with structured course fee breakdowns and digital ID cards
     if (household && Array.isArray(household.wards)) {
+        const realWardIds = household.wards.map(w => w.id).filter(id => id && id !== 'demo-ward-1');
+        const cards = realWardIds.length > 0
+            ? await listStudentIdCards(context.tenantId, { studentIds: realWardIds }).catch(() => [])
+            : [];
+        const cardByStudent = new Map<string, StudentIdCardRecord>();
+        for (const c of cards) {
+            if (!cardByStudent.has(c.studentId)) cardByStudent.set(c.studentId, c);
+        }
+
         for (const ward of household.wards) {
+            ward.idCard = cardByStudent.get(ward.id) ?? null;
             if (ward.id && ward.id !== 'demo-ward-1') {
                 try {
                     const breakdown = await getStudentCourseFeeBreakdown(context.tenantId, ward.id);

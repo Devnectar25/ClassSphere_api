@@ -65,6 +65,10 @@ export async function PUT(req: NextRequest) {
         if (logo && (typeof logo !== 'string' || !/^data:image\/(png|jpeg|webp|svg\+xml);base64,/.test(logo) || logo.length > MAX_LOGO_BYTES * 1.37)) {
             return problem(context, req, 400, 'Validation Error', 'Logo must be a PNG, JPG, WEBP or SVG image of at most 512 KB.');
         }
+        const sig = branding?.signatorySignatureUrl;
+        if (sig && (typeof sig !== 'string' || !/^data:image\/(png|jpeg|webp|svg\+xml);base64,/.test(sig) || sig.length > MAX_LOGO_BYTES * 1.37)) {
+            return problem(context, req, 400, 'Validation Error', 'Signatory signature must be a PNG, JPG, WEBP or SVG image of at most 512 KB.');
+        }
         if (currency !== undefined && currency !== null && (typeof currency !== 'string' || !/^[A-Za-z]{3}$/.test(currency.trim()))) {
             return problem(context, req, 400, 'Validation Error', 'Currency must be a valid 3-letter ISO currency code (e.g. INR, USD, EUR).');
         }

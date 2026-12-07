@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { callFn } from '@/lib/db/db';
+import { callFn, query } from '@/lib/db/db';
 import { generatePassword, hashPassword } from '@/lib/auth';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
@@ -13,10 +13,117 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'guardians.read');
     if (context instanceof Response) return context;
     try {
-        const guardians = await callFn<Array<{ students: Array<{ studentId: string }> }>>('academics.fn_guardian_list', context.tenantId, context.branchId);
+        const guardians = await callFn<Array<{ guardianId: string; payerStatus: string; students: Array<{ studentId: string }> }>>(
+            'academics.fn_guardian_list',
+            context.tenantId,
+            context.branchId
+        );
         const students = await studentIdsInScope(context);
-        if (!students) return ok(context, guardians);
-        return ok(context, guardians.map(g => ({ ...g, students: g.students.filter(s => students.has(s.studentId)) })).filter(g => g.students.length > 0));
+        const scopedGuardians = students
+            ? guardians.map(g => ({ ...g, students: g.students.filter(s => students.has(s.studentId)) })).filter(g => g.students.length > 0)
+            : guardians;
+
+        const allStudentIds = [...new Set(scopedGuardians.flatMap(g => g.students.map(s => s.studentId)))];
+        const overdueByStudent = new Map<string, { due: number; days: number }>();
+        if (allStudentIds.length > 0) {
+            const rows = await query<{ student_id: string; due_amount: string; max_days: number }>(
+                `SELECT student_id,
+                        COALESCE(SUM(balance_amount + COALESCE(late_fee_amount, 0)), 0)::text AS due_amount,
+                        COALESCE(MAX(GREATEST(0, (CURRENT_DATE - due_date)::int)), 0)::int AS max_days
+                 FROM billing.invoices
+                 WHERE tenant_id = $1
+                   AND student_id = ANY($2::uuid[])
+                   AND balance_amount > 0
+                   AND status NOT IN ('void', 'cancelled', 'waived')
+                   AND waived_at IS NULL
+                   AND due_date < CURRENT_DATE
+                 GROUP BY student_id`,
+                [context.tenantId, allStudentIds]
+            );
+            for (const r of rows) {
+                overdueByStudent.set(r.student_id, { due: Number(r.due_amount), days: r.max_days });
+            }
+        }
+
+        const enriched = scopedGuardians.map(g => {
+            let dueAmount = 0;
+            let overdueDays = 0;
+            for (const st of g.students) {
+                const info = overdueByStudent.get(st.studentId);
+                if (info) {
+                    dueAmount += info.due;
+                    if (info.days > overdueDays) overdueDays = info.days;
+                }
+            }
+            return {
+                ...g,
+                dueAmount: Math.round(dueAmount * 100) / 100,
+                overdueDays,
+            };
+        });
+
+        const guardianId = req.nextUrl.searchParams.get('guardianId');
+        if (guardianId) {
+            const target = enriched.find(g => g.guardianId === guardianId);
+            if (!target) return problem(context, req, 404, 'Not Found', 'Guardian not found.');
+            const stuIds = target.students.map(s => s.studentId);
+            const invoices = stuIds.length === 0 ? [] : await query<{
+                invoice_id: string; invoice_number: string; student_id: string; student_name: string;
+                designation: string; total_amount: string; paid_amount: string; balance_amount: string;
+                due_date: string; status: string; overdue_status: string;
+            }>(
+                `SELECT i.invoice_id, i.invoice_number, i.student_id,
+                        s.first_name || ' ' || s.last_name AS student_name,
+                        i.designation, i.total_amount::text, i.paid_amount::text, i.balance_amount::text,
+                        i.due_date::text, i.status, i.overdue_status
+                 FROM billing.invoices i
+                 JOIN academics.students s ON s.student_id = i.student_id
+                 WHERE i.tenant_id = $1 AND i.student_id = ANY($2::uuid[])
+                   AND i.status NOT IN ('void', 'cancelled')
+                 ORDER BY i.due_date DESC`,
+                [context.tenantId, stuIds]
+            );
+            const payments = stuIds.length === 0 ? [] : await query<{
+                payment_id: string; receipt_number: string; student_name: string;
+                amount: string; payment_method: string; status: string; paid_at: string;
+            }>(
+                `SELECT p.payment_id, p.receipt_number,
+                        s.first_name || ' ' || s.last_name AS student_name,
+                        p.amount::text, p.payment_method, p.status, p.paid_at::text
+                 FROM billing.payments p
+                 JOIN academics.students s ON s.student_id = p.student_id
+                 WHERE p.tenant_id = $1 AND p.student_id = ANY($2::uuid[])
+                 ORDER BY p.paid_at DESC`,
+                [context.tenantId, stuIds]
+            );
+            return ok(context, {
+                ...target,
+                invoices: invoices.map(inv => ({
+                    invoiceId: inv.invoice_id,
+                    invoiceNumber: inv.invoice_number,
+                    studentId: inv.student_id,
+                    studentName: inv.student_name,
+                    designation: inv.designation,
+                    totalAmount: Number(inv.total_amount),
+                    paidAmount: Number(inv.paid_amount),
+                    balanceAmount: Number(inv.balance_amount),
+                    dueDate: inv.due_date,
+                    status: inv.status,
+                    overdueStatus: inv.overdue_status,
+                })),
+                payments: payments.map(p => ({
+                    paymentId: p.payment_id,
+                    receiptNumber: p.receipt_number,
+                    studentName: p.student_name,
+                    amount: Number(p.amount),
+                    paymentMethod: p.payment_method,
+                    status: p.status,
+                    paidAt: p.paid_at,
+                })),
+            });
+        }
+
+        return ok(context, enriched);
     } catch (err) {
         return fail(err, context, req);
     }

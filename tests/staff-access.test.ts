@@ -195,7 +195,7 @@ test('assignments are managed by academy admins, validated and only for Staff', 
 });
 
 test('other branch users stay within their branch; admins see everything', async () => {
-    for (const role of ['BranchManager', 'Instructor', 'Finance']) {
+    for (const role of ['BranchManager', 'Finance']) {
         const u = await user(role, south);
         for (const search of ['', '?branchId=all', `?branchId=${north}`]) assert.deepEqual(await names(call('batches', 'GET', u, { search }), 'name'), ['Shared', 'X1'], role);
         assert.deepEqual(await names(call('courses', 'GET', u), 'title'), ['C-Shared', 'C-X1']);
@@ -207,6 +207,19 @@ test('other branch users stay within their branch; admins see everything', async
     assert.equal((await names(call('batches', 'GET', boss, { search: '?branchId=all', header: north }), 'name')).length, 5, 'a selected branch view is not a restriction');
     assert.equal((await names(call('courses', 'GET', boss, { header: north }), 'title')).length, 4);
     assert.equal((await must(call('students', 'GET', boss, { search: `?studentId=${S.Dan}`, header: north }))).enrollments.length, 1);
+});
+
+test('instructors see only their assigned courses, batches, and students', async () => {
+    const inst = await user('Instructor', south);
+    assert.deepEqual(await names(call('batches', 'GET', inst), 'name'), []);
+    assert.deepEqual(await names(call('courses', 'GET', inst), 'title'), []);
+    assert.deepEqual((await must(call('students', 'GET', inst))).students, []);
+
+    await must(assign(inst, south, [], ['X1']));
+    assert.deepEqual(await names(call('batches', 'GET', inst), 'name'), ['X1']);
+    assert.deepEqual(await names(call('courses', 'GET', inst), 'title'), ['C-X1']);
+    assert.deepEqual((await must(call('students', 'GET', inst))).students.map((x: Json) => x.firstName), ['Dan']);
+    assert.equal((await call('students', 'GET', inst, { search: `?studentId=${S.Ann}` })).status, 403);
 });
 
 test('losing an assigned batch never opens the rest of its course', async () => {

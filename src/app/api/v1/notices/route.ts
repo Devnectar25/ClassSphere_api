@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { requireAssignedBatch, requireStudentInScope } from '@/lib/api/scope';
+import { requireAssignedBatch, requireStudentInScope, staffScope, studentIdsInScope } from '@/lib/api/scope';
 
 const NOTICE_TYPES = ['announcement', 'notice', 'alert', 'event', 'meeting'];
 
@@ -14,7 +14,21 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
-        return ok(context, await callFn('engagement.fn_notice_list', context.tenantId, context.branchId));
+        const notices = await callFn<Array<{ notice_id: string }>>('engagement.fn_notice_list', context.tenantId, context.branchId);
+        const scope = await staffScope(context);
+        if (!scope) return ok(context, notices);
+        const students = await studentIdsInScope(context);
+        const visible = await query<{ notice_id: string }>(
+            `SELECT notice_id FROM engagement.notices
+             WHERE tenant_id = $1
+               AND (author_actor_id = $2
+                    OR (target_batch_id IS NULL AND target_audience IN ('all', 'staff', 'instructors'))
+                    OR target_batch_id = ANY($3::uuid[])
+                    OR (target_audience = 'individual' AND target_student_ids && $4::uuid[]))`,
+            [context.tenantId, context.actorId, scope.batchIds, [...(students ?? [])]]
+        );
+        const allowed = new Set(visible.map(v => v.notice_id));
+        return ok(context, notices.filter(n => allowed.has(n.notice_id)));
     } catch (err) {
         return fail(err, context, req);
     }
@@ -108,6 +122,111 @@ export async function POST(req: NextRequest) {
         }
 
         return ok(context, result, 201);
+    } catch (err) {
+        return fail(err, context, req);
+    }
+}
+
+export async function PUT(req: NextRequest) {
+    const context = await authorize(req, 'notices.write');
+    if (context instanceof Response) return context;
+    try {
+        const body = await req.json();
+        const { noticeId, action } = body;
+        if (!noticeId) return problem(context, req, 400, 'Validation Error', 'noticeId is required.');
+
+        if (action === 'publish') {
+            const [updated] = await query<{ notice_id: string }>(
+                `UPDATE engagement.notices
+                 SET status = 'published', published_at = now()
+                 WHERE notice_id = $1 AND tenant_id = $2
+                   AND ($3::uuid IS NULL OR branch_id IS NULL OR branch_id = $3::uuid)
+                 RETURNING notice_id`,
+                [noticeId, context.tenantId, context.branchId]
+            );
+            if (!updated) return problem(context, req, 404, 'Not Found', 'Notice not found.');
+            return ok(context, { success: true, noticeId: updated.notice_id, status: 'published' });
+        }
+
+        const { title, content, noticeType, status, priority, targetAudience, targetBatchId, channels, scheduledAt, expiresAt,
+            eventStartAt, eventEndAt, venue, meetingLink, targetStudentIds } = body;
+        if (!String(title ?? '').trim() || !String(content ?? '').trim()) {
+            return problem(context, req, 400, 'Validation Error', 'Title and content are required.');
+        }
+        const isIndividual = targetAudience === 'individual';
+        const studentIds: string[] = isIndividual && Array.isArray(targetStudentIds)
+            ? [...new Set(targetStudentIds.map((id: unknown) => String(id)).filter(Boolean))]
+            : [];
+        if (isIndividual && studentIds.length === 0) {
+            return problem(context, req, 400, 'Validation Error', 'Choose at least one student to send this notice to.');
+        }
+        const isEvent = noticeType === 'event';
+        const isMeeting = noticeType === 'meeting';
+        const [updated] = await query<{ notice_id: string }>(
+            `UPDATE engagement.notices
+             SET title = $1,
+                 content = $2,
+                 notice_type = COALESCE($3, notice_type),
+                 status = COALESCE($4, status),
+                 priority = COALESCE($5, priority),
+                 target_audience = COALESCE($6, target_audience),
+                 target_batch_id = $7::uuid,
+                 target_student_ids = $8::uuid[],
+                 channels = COALESCE($9::text[], channels),
+                 published_at = CASE WHEN $4 = 'scheduled' AND $10::timestamptz IS NOT NULL THEN $10::timestamptz
+                                     WHEN $4 = 'published' THEN COALESCE(published_at, now())
+                                     ELSE published_at END,
+                 expires_at = $11::timestamptz,
+                 event_start_at = $12::timestamptz,
+                 event_end_at = $13::timestamptz,
+                 venue = $14,
+                 meeting_link = $15
+             WHERE notice_id = $16 AND tenant_id = $17
+               AND ($18::uuid IS NULL OR branch_id IS NULL OR branch_id = $18::uuid)
+             RETURNING notice_id`,
+            [
+                String(title).trim(),
+                String(content).trim(),
+                noticeType || null,
+                status || null,
+                priority || null,
+                targetAudience || null,
+                targetAudience === 'students' && targetBatchId ? targetBatchId : null,
+                isIndividual ? studentIds : null,
+                Array.isArray(channels) ? channels : null,
+                scheduledAt || null,
+                expiresAt || null,
+                isEvent || isMeeting ? eventStartAt || null : null,
+                isEvent || isMeeting ? eventEndAt || null : null,
+                isEvent ? String(venue ?? '').trim() || null : null,
+                isMeeting ? String(meetingLink ?? '').trim() || null : null,
+                noticeId,
+                context.tenantId,
+                context.branchId,
+            ]
+        );
+        if (!updated) return problem(context, req, 404, 'Not Found', 'Notice not found.');
+        return ok(context, { success: true, noticeId: updated.notice_id });
+    } catch (err) {
+        return fail(err, context, req);
+    }
+}
+
+export async function DELETE(req: NextRequest) {
+    const context = await authorize(req, 'notices.write');
+    if (context instanceof Response) return context;
+    try {
+        const noticeId = req.nextUrl.searchParams.get('noticeId');
+        if (!noticeId) return problem(context, req, 400, 'Validation Error', 'noticeId is required.');
+        const [deleted] = await query<{ notice_id: string }>(
+            `DELETE FROM engagement.notices
+             WHERE notice_id = $1 AND tenant_id = $2
+               AND ($3::uuid IS NULL OR branch_id IS NULL OR branch_id = $3::uuid)
+             RETURNING notice_id`,
+            [noticeId, context.tenantId, context.branchId]
+        );
+        if (!deleted) return problem(context, req, 404, 'Not Found', 'Notice not found.');
+        return ok(context, { deleted: true, noticeId: deleted.notice_id });
     } catch (err) {
         return fail(err, context, req);
     }

@@ -2,6 +2,10 @@ import { NextRequest } from 'next/server';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { verifyIdCardByToken } from '@/lib/academics/id-cards';
 
+/**
+ * Public QR Verification Endpoint for Digital Student ID Cards.
+ * Exposes strictly non-sensitive verification data only.
+ */
 export async function GET(req: NextRequest) {
     const correlationId = req.headers.get('x-correlation-id') || crypto.randomUUID();
     const ctx = { correlationId };

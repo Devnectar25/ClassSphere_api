@@ -21,6 +21,9 @@ export async function GET(req: NextRequest) {
 
     // Case 0: Staff Attendance Roll Call by branch and session date
     if (type === 'staff' && date) {
+        if (context.actorRole === 'Instructor') {
+            return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance.');
+        }
         try {
             await query(`
                 CREATE TABLE IF NOT EXISTS tenant.staff_attendance_records (
@@ -178,6 +181,9 @@ export async function POST(req: NextRequest) {
 
         // Staff attendance bulk mark
         if (type === 'staff') {
+            if (context.actorRole === 'Instructor') {
+                return problem(context, req, 403, 'Forbidden', 'Instructors cannot mark staff attendance.');
+            }
             if (!sessionDate || !Array.isArray(records)) {
                 return problem(context, req, 400, 'Validation Error', 'sessionDate and records array are required for staff attendance.');
             }

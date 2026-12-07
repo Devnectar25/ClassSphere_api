@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
+import { batchInScope, staffScope } from '@/lib/api/scope';
 import {
     calculateStudentCourseProgress,
     listCourseCompletionCandidates,
@@ -25,6 +26,9 @@ export async function GET(req: NextRequest) {
             if (!progress) {
                 return problem(context, req, 404, 'Not Found', 'Course enrollment record not found.');
             }
+            if (!(await batchInScope(context, progress.batchId))) {
+                return problem(context, req, 403, 'Forbidden', 'This enrollment is not in a batch assigned to you.');
+            }
             return ok(context, progress);
         }
 
@@ -40,7 +44,8 @@ export async function GET(req: NextRequest) {
             status
         });
 
-        return ok(context, candidates);
+        const scope = await staffScope(context);
+        return ok(context, scope ? candidates.filter(c => scope.batchIds.includes(c.batchId)) : candidates);
     } catch (err) {
         return fail(err, context, req);
     }

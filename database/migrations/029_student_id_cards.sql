@@ -31,4 +31,3 @@ CREATE INDEX IF NOT EXISTS idx_student_id_cards_token
 
 CREATE INDEX IF NOT EXISTS idx_student_id_cards_tenant_status
     ON academics.student_id_cards (tenant_id, status);
-
