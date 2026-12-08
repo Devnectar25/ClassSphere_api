@@ -295,7 +295,7 @@ BEGIN
                (SELECT COUNT(*) FROM academics.batches b WHERE b.course_id = crs.course_id) AS batch_count,
                (SELECT COUNT(*) FROM academics.enrollments en
                 JOIN academics.batches b ON b.batch_id = en.batch_id
-                WHERE b.course_id = crs.course_id AND en.status = 'enrolled') AS student_count
+                WHERE b.course_id = crs.course_id AND en.status IN ('enrolled', 'confirmed', 'active', 'approved')) AS student_count
         FROM academics.courses crs
         WHERE crs.tenant_id = p_tenant_id
         ORDER BY crs.created_at DESC
@@ -306,7 +306,7 @@ BEGIN
     FROM (
         SELECT bt.batch_id, bt.name AS batch_name, crs.title AS course_title,
                br.name AS branch_name, bt.start_date, bt.end_date, bt.capacity,
-               (SELECT COUNT(*) FROM academics.enrollments en WHERE en.batch_id = bt.batch_id AND en.status = 'enrolled') AS active_students,
+               (SELECT COUNT(*) FROM academics.enrollments en WHERE en.batch_id = bt.batch_id AND en.status IN ('enrolled', 'confirmed', 'active', 'approved')) AS active_students,
                bt.status
         FROM academics.batches bt
         JOIN academics.courses crs ON crs.course_id = bt.course_id

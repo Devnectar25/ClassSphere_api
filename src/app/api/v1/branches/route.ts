@@ -201,7 +201,7 @@ export async function GET(req: NextRequest) {
 }
 
 /**
- * Branch creation (within the subscription's branch quota)
+ * Branch creation (no plan limit: ClassSphere is free)
  * Traceability: TDD Section 10.4; PLT-005
  */
 export async function POST(req: NextRequest) {
@@ -210,12 +210,6 @@ export async function POST(req: NextRequest) {
     try {
         const { name, code, address, phone, headUserId, headName, isPrimary, isActive } = await req.json();
         if (!name?.trim() || !code?.trim()) return problem(context, req, 400, 'Validation Error', 'Branch name and code are required.');
-
-        const check = await callFn<{ allowed: boolean; maximum: number; planTier: string }>('tenant.fn_entitlement_check', context.tenantId, 'branches');
-        if (!check.allowed) {
-            return problem(context, req, 402, 'Subscription Entitlement Exceeded',
-                `Branch limit of ${check.maximum} reached for the ${check.planTier} plan.`);
-        }
 
         const result = await callFn<{ success: boolean; branchId: string }>('tenant.fn_branch_create',
             context.tenantId, name.trim(), String(code).trim().toUpperCase(), address?.trim() || null, phone?.trim() || null, context.actorId);

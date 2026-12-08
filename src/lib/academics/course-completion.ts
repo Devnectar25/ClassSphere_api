@@ -510,7 +510,7 @@ export async function listCourseCompletionCandidates(
     } else if (filter.status === 'transferred') {
         sql += ` AND e.status = 'transferred'`;
     } else if (filter.status === 'enrolled') {
-        sql += ` AND e.status = 'enrolled'`;
+        sql += ` AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')`;
     }
 
     sql += ` ORDER BY e.enrolled_at DESC LIMIT 200`;

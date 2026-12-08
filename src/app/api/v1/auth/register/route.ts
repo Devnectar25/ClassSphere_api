@@ -33,7 +33,7 @@ function passwordProblem(password: string): string | null {
 }
 
 /**
- * Self-service sign-up: a new academy owner creates their workspace and is signed in as its admin.
+ * Free self-service sign-up: a new academy owner creates their workspace and is signed in as its admin.
  * Public (no session). Email is optional (mobile-only owners sign in with their mobile number).
  * An email or mobile number that already has a sign-in is refused with 409.
  */
@@ -55,20 +55,8 @@ export async function POST(req: NextRequest) {
         const city = tidy(body.city);
         const address = tidy(body.address);
         const location = tidy(body.location);
-        const { academyType, planTier, acceptTerms, gatewayPaymentId, gatewayOrderId, gatewaySignature } = body;
+        const { academyType, acceptTerms } = body;
         const password = typeof body.password === 'string' ? body.password : '';
-
-        // If Razorpay payment details are provided, verify signature
-        const rzpSecret = process.env.RAZORPAY_KEY_SECRET;
-        if (rzpSecret && gatewayOrderId && gatewayPaymentId && gatewaySignature) {
-            const expectedSig = crypto
-                .createHmac('sha256', rzpSecret)
-                .update(`${gatewayOrderId}|${gatewayPaymentId}`)
-                .digest('hex');
-            if (expectedSig !== gatewaySignature) {
-                return fail(400, 'Payment Verification Failed', 'Invalid Razorpay payment signature.');
-            }
-        }
 
         if (!academyName || !firstName || !lastName || !email || !phone || !password) {
             return fail(400, 'Validation Error', 'Please fill in all required fields (including email address).');
@@ -121,7 +109,7 @@ export async function POST(req: NextRequest) {
         }
 
         const result = await callFn<{ tenantId: string; adminUserId: string }>('tenant.fn_tenant_register',
-            academyName, academyType, planTier || null, `${firstName} ${lastName}`, email || null, phone, hashPassword(String(password)),
+            academyName, academyType, null, `${firstName} ${lastName}`, email || null, phone, hashPassword(String(password)),
             country, state || null, city || null, address || null, location || null);
 
         // Sign the new owner straight into their academy

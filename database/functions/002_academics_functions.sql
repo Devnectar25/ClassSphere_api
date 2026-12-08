@@ -264,7 +264,7 @@ AS $$
                (SELECT COUNT(*) FROM academics.batches b WHERE b.course_id = c.course_id) AS batch_count,
                (SELECT COUNT(DISTINCT e.student_id)
                 FROM academics.enrollments e JOIN academics.batches b ON b.batch_id = e.batch_id
-                WHERE b.course_id = c.course_id AND e.status = 'enrolled') AS student_count
+                WHERE b.course_id = c.course_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')) AS student_count
         FROM academics.courses c
         LEFT JOIN tenant.branches br ON br.branch_id = c.branch_id AND br.tenant_id = c.tenant_id
         WHERE c.tenant_id = p_tenant_id
@@ -284,7 +284,7 @@ AS $$
     FROM (
         SELECT b.batch_id, b.branch_id, b.name, b.room, b.capacity, b.status, b.start_date, b.end_date,
                c.course_id, c.title AS course_title, c.tuition_amount AS tuition_amount, br.name AS branch_name, b.instructor_user_id, u.full_name AS instructor_name,
-               (SELECT COUNT(*) FROM academics.enrollments e WHERE e.batch_id = b.batch_id AND e.status = 'enrolled') AS enrolled_count,
+               (SELECT COUNT(*) FROM academics.enrollments e WHERE e.batch_id = b.batch_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')) AS enrolled_count,
                COALESCE((
                    SELECT jsonb_agg(jsonb_build_object(
                        'weekday', s.weekday,
@@ -446,7 +446,7 @@ AS $$
             ) ORDER BY st.first_name, st.last_name)
             FROM academics.enrollments e
             JOIN academics.students st ON st.student_id = e.student_id
-            WHERE e.batch_id = p_batch_id AND e.tenant_id = p_tenant_id AND e.status = 'enrolled'
+            WHERE e.batch_id = p_batch_id AND e.tenant_id = p_tenant_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
         ), '[]'::jsonb)
     );
 $$;
@@ -484,7 +484,7 @@ BEGIN
         AND ar.batch_id = p_batch_id
         AND ar.student_id = st.student_id
         AND ar.session_date = p_session_date
-    WHERE e.batch_id = p_batch_id AND e.tenant_id = p_tenant_id AND e.status = 'enrolled';
+    WHERE e.batch_id = p_batch_id AND e.tenant_id = p_tenant_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved');
 
     RETURN jsonb_build_object(
         'batch_id', p_batch_id,
@@ -564,7 +564,7 @@ BEGIN
                 SELECT jsonb_agg(jsonb_build_object('batch_id', b.batch_id, 'name', b.name))
                 FROM academics.enrollments e
                 JOIN academics.batches b ON b.batch_id = e.batch_id
-                WHERE e.student_id = p_student_id AND e.status = 'enrolled'
+                WHERE e.student_id = p_student_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
             ), '[]'::jsonb)
         ),
         'summary', jsonb_build_object(

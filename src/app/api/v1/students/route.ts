@@ -1076,13 +1076,6 @@ export async function POST(req: NextRequest) {
             }, 200);
         }
 
-        // Entitlement limit check (PLT-005, PLT-006)
-        const check = await callFn<{ allowed: boolean; maximum: number; planTier: string }>(
-            'tenant.fn_entitlement_check', context.tenantId, 'seats');
-        if (!check.allowed) {
-            return problem(context, req, 402, 'Subscription Entitlement Exceeded',
-                `Seat limit of ${check.maximum} reached for ${check.planTier} tier. Upgrade subscription to enroll more students.`);
-        }
         const firstName = String(body.firstName ?? '').trim();
         const lastName = String(body.lastName ?? '').trim();
         const email = String(body.email ?? '').trim().toLowerCase();
@@ -1836,7 +1829,7 @@ export async function PUT(req: NextRequest) {
 
                 const effectiveBatchId = batchId || (
                     await query<{ batch_id: string }>(
-                        `SELECT batch_id FROM academics.enrollments WHERE student_id = $1 AND status = 'enrolled' LIMIT 1`,
+                        `SELECT batch_id FROM academics.enrollments WHERE student_id = $1 AND status IN ('enrolled', 'confirmed', 'active', 'approved') LIMIT 1`,
                         [studentId]
                     )
                 )[0]?.batch_id;

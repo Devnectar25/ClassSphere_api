@@ -34,7 +34,7 @@ async function must(res: Response) {
 }
 
 function call(
-    handler: (req: NextRequest) => Promise<Response>,
+    handler: (req: InstanceType<typeof NextRequest>) => Promise<Response>,
     path: string,
     method: string,
     actor: { id: string; role: string; tenantId?: string; branchId?: string | null } | null,
@@ -45,7 +45,7 @@ function call(
         headers.authorization = `Bearer ${signToken({
             sub: actor.id,
             name: 'Test Actor',
-            tid: actor.tenantId,
+            tid: actor.tenantId ?? null,
             role: actor.role as never,
             bid: actor.branchId ?? null,
             pa: false,

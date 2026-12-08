@@ -152,7 +152,7 @@ BEGIN
         RAISE EXCEPTION 'End date cannot be before the start date' USING ERRCODE = '22023';
     END IF;
 
-    SELECT COUNT(*) INTO v_enrolled FROM academics.enrollments WHERE batch_id = p_batch_id AND status = 'enrolled';
+    SELECT COUNT(*) INTO v_enrolled FROM academics.enrollments WHERE batch_id = p_batch_id AND status IN ('enrolled', 'confirmed', 'active', 'approved');
     IF p_capacity IS NULL OR p_capacity < 1 THEN
         RAISE EXCEPTION 'Capacity must be at least 1' USING ERRCODE = '22023';
     END IF;

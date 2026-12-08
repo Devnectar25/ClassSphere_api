@@ -18,7 +18,6 @@ export async function GET() {
         servers: [{ url: '/api/v1', description: 'API v1' }],
         paths: {
             '/health': get('Service health and database readiness probe'),
-            '/plans': get('Public subscription plan catalogue'),
             '/auth/login': post('Authenticate user and detect MFA requirements'),
             '/auth/mfa': post('Verify TOTP challenge'),
             '/tenants': {
