@@ -311,39 +311,20 @@ CREATE OR REPLACE FUNCTION tenant.fn_entitlement_check(
     p_tenant_id UUID,
     p_metric VARCHAR(50)
 ) RETURNS JSONB
-LANGUAGE plpgsql
+LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = tenant, platform, public
+SET search_path = tenant, academics, public
 AS $$
-DECLARE
-    v_sub RECORD;
-    v_allowed BOOLEAN := true;
-    v_current_count INT := 0;
-    v_max_allowed INT := 0;
-BEGIN
-    SELECT * INTO v_sub FROM platform.subscriptions WHERE tenant_id = p_tenant_id AND status = 'active';
-    IF NOT FOUND THEN
-        RETURN jsonb_build_object('allowed', false, 'reason', 'No active subscription found');
-    END IF;
-
-    IF p_metric = 'seats' THEN
-        SELECT COUNT(*) INTO v_current_count FROM academics.students WHERE tenant_id = p_tenant_id AND status = 'active';
-        v_max_allowed := v_sub.max_seats;
-        v_allowed := (v_current_count < v_max_allowed);
-    ELSIF p_metric = 'branches' THEN
-        SELECT COUNT(*) INTO v_current_count FROM tenant.branches WHERE tenant_id = p_tenant_id AND is_active = true;
-        v_max_allowed := v_sub.max_branches;
-        v_allowed := (v_current_count < v_max_allowed);
-    END IF;
-
-    RETURN jsonb_build_object(
-        'allowed', v_allowed,
-        'current', v_current_count,
-        'maximum', v_max_allowed,
-        'planTier', v_sub.plan_tier
+    -- ClassSphere is free: usage is reported, never limited
+    SELECT jsonb_build_object(
+        'allowed', true,
+        'current', CASE p_metric
+            WHEN 'seats' THEN (SELECT COUNT(*) FROM academics.students WHERE tenant_id = p_tenant_id AND status = 'active')
+            WHEN 'branches' THEN (SELECT COUNT(*) FROM tenant.branches WHERE tenant_id = p_tenant_id AND is_active = true)
+            ELSE 0 END,
+        'maximum', NULL
     );
-END;
 $$;
 
 -- Workspace profile for the signed-in actor: organization, subscription, branches and entitlements
@@ -385,7 +366,7 @@ AS $$
                               OR (s.branch_id IS NULL AND s.student_id IN (
                                   SELECT e.student_id FROM academics.enrollments e
                                   JOIN academics.batches bt ON bt.batch_id = e.batch_id
-                                  WHERE bt.branch_id = br.branch_id AND e.status = 'enrolled'
+                                  WHERE bt.branch_id = br.branch_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
                               ))
                           )) AS student_count
                 FROM tenant.branches br

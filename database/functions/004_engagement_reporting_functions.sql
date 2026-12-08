@@ -147,7 +147,7 @@ BEGIN
                s.enrollment_number,
                (SELECT string_agg(b.name, ', ' ORDER BY b.name)
                 FROM academics.enrollments e JOIN academics.batches b ON b.batch_id = e.batch_id
-                WHERE e.student_id = i.student_id AND e.status = 'enrolled') AS batches
+                WHERE e.student_id = i.student_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')) AS batches
         FROM billing.invoices i
         JOIN academics.students s ON s.student_id = i.student_id
         WHERE i.tenant_id = p_tenant_id AND i.balance_amount > 0 AND i.status <> 'void' AND i.due_date < CURRENT_DATE
@@ -279,7 +279,7 @@ AS $$
         SELECT paid_amount AS amount, 'Cash' AS payment_method, COALESCE(updated_at, created_at) AS created_at, student_id
         FROM billing.invoices
         WHERE tenant_id = p_tenant_id AND status <> 'void' AND paid_amount > 0
-          AND invoice_id NOT IN (SELECT invoice_id FROM billing.payments WHERE tenant_id = p_tenant_id)
+          AND NOT EXISTS (SELECT 1 FROM billing.payments bp WHERE bp.invoice_id = invoices.invoice_id)
     ), paid_filtered AS (
         SELECT * FROM paid
         WHERE (p_branch_id IS NULL OR student_id IN (SELECT st.student_id FROM academics.students st WHERE st.branch_id = p_branch_id))
@@ -319,7 +319,7 @@ AS $$
             SELECT jsonb_agg(to_jsonb(bc) ORDER BY bc.students DESC)
             FROM (
                 SELECT b.name, b.capacity,
-                       (SELECT COUNT(*) FROM academics.enrollments e WHERE e.batch_id = b.batch_id AND e.status = 'enrolled') AS students
+                       (SELECT COUNT(*) FROM academics.enrollments e WHERE e.batch_id = b.batch_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')) AS students
                 FROM academics.batches b WHERE b.tenant_id = p_tenant_id AND b.status = 'active' AND (p_branch_id IS NULL OR b.branch_id = p_branch_id)
                 ORDER BY students DESC LIMIT 5
             ) bc
@@ -362,7 +362,7 @@ AS $$
         SELECT paid_amount AS amount, 'posted' AS status, COALESCE(updated_at, created_at) AS created_at, false AS is_online, student_id
         FROM billing.invoices
         WHERE tenant_id = p_tenant_id AND status <> 'void' AND paid_amount > 0
-          AND invoice_id NOT IN (SELECT invoice_id FROM billing.payments WHERE tenant_id = p_tenant_id)
+          AND NOT EXISTS (SELECT 1 FROM billing.payments bp WHERE bp.invoice_id = invoices.invoice_id)
     ), pay AS (
         SELECT * FROM pay_raw
         WHERE (p_branch_id IS NULL OR student_id IN (SELECT st.student_id FROM academics.students st WHERE st.branch_id = p_branch_id))
@@ -562,7 +562,7 @@ BEGIN
             FROM academics.enrollments e
             JOIN academics.batches b ON b.batch_id = e.batch_id
             JOIN academics.courses c ON c.course_id = b.course_id
-            WHERE e.student_id = s.student_id AND e.status = 'enrolled'
+            WHERE e.student_id = s.student_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
         ) enr ON true
         LEFT JOIN LATERAL (
             SELECT SUM(balance_amount) AS balance FROM billing.invoices WHERE student_id = s.student_id AND status <> 'void'
@@ -614,7 +614,7 @@ BEGIN
                 CROSS JOIN LATERAL (
                     SELECT CURRENT_DATE + ((sc.weekday - EXTRACT(ISODOW FROM CURRENT_DATE)::int + 7) % 7) AS next_date
                 ) nd
-                WHERE e.student_id = s.student_id AND e.status = 'enrolled'
+                WHERE e.student_id = s.student_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
             ) x
         ) tt ON true
         LEFT JOIN LATERAL (
@@ -634,7 +634,7 @@ BEGIN
             JOIN academics.batches b ON b.batch_id = e.batch_id
             JOIN identity_app.users u ON u.user_id = b.instructor_user_id
             LEFT JOIN tenant.memberships m ON m.user_id = u.user_id AND m.tenant_id = p_tenant_id AND m.role = 'Instructor'
-            WHERE e.student_id = s.student_id AND e.status = 'enrolled'
+            WHERE e.student_id = s.student_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
             ORDER BY e.enrolled_at LIMIT 1
         ) mentor ON true
         LEFT JOIN LATERAL (
@@ -839,7 +839,7 @@ BEGIN
     FROM academics.enrollments e
     JOIN academics.batches b ON b.batch_id = e.batch_id
     JOIN identity_app.users u ON u.user_id = b.instructor_user_id
-    WHERE e.student_id = p_student_id AND e.status = 'enrolled'
+    WHERE e.student_id = p_student_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
     ORDER BY e.enrolled_at LIMIT 1;
 
     INSERT INTO engagement.advisory_bookings (tenant_id, student_id, mentor_user_id, slot_at, topic, requested_by_actor_id)

@@ -28,6 +28,9 @@ export async function GET(req: NextRequest) {
                 return ok(context, await callFn('reporting.fn_platform_metrics'));
             case 'dashboard':
                 return ok(context, await callFn('reporting.fn_dashboard_summary', context.tenantId, context.branchId));
+            case 'activities':
+                // Memberships, matches, events, facilities, inventory and assessments (category modules)
+                return ok(context, await callFn('activities.fn_activity_summary', context.tenantId, context.branchId));
             case 'collection':
                 return ok(context, await callFn('reporting.fn_collection_report', context.tenantId, context.branchId));
             case 'aging':

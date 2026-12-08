@@ -241,7 +241,7 @@ export async function POST(req: NextRequest) {
         // Auto-resolve batchId from student enrollments if not explicitly provided
         if (!batchId && studentId) {
             const enrolled = await query<{ batch_id: string }>(
-                `SELECT batch_id FROM academics.enrollments WHERE student_id = $1 AND tenant_id = $2 AND status = 'enrolled' LIMIT 1`,
+                `SELECT batch_id FROM academics.enrollments WHERE student_id = $1 AND tenant_id = $2 AND status IN ('enrolled', 'confirmed', 'active', 'approved') LIMIT 1`,
                 [studentId, context.tenantId]
             );
             batchId = enrolled[0]?.batch_id;

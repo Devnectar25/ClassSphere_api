@@ -243,7 +243,7 @@ AS $$
                END AS effective_status,
                (SELECT string_agg(b.name, ', ' ORDER BY b.name)
                 FROM academics.enrollments e JOIN academics.batches b ON b.batch_id = e.batch_id
-                WHERE e.student_id = i.student_id AND e.status = 'enrolled') AS batches,
+                WHERE e.student_id = i.student_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')) AS batches,
                (SELECT MAX(p.created_at) FROM billing.payments p
                 WHERE p.invoice_id = i.invoice_id AND p.status NOT IN ('verification_pending', 'rejected')) AS paid_on
         FROM billing.invoices i
