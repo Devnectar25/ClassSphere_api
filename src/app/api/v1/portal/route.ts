@@ -393,8 +393,31 @@ export async function GET(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const household = await loadHousehold(context, req.nextUrl.searchParams.get('guardianId'));
-        const tests = await scheduledTests(context.tenantId, household.wards.map(w => w.id).filter(id => id !== 'demo-ward-1'));
-        for (const ward of household.wards) ward.scheduledTests = tests.get(ward.id) ?? [];
+        const wardIds = household.wards.map(w => w.id).filter(id => id !== 'demo-ward-1');
+        const tests = await scheduledTests(context.tenantId, wardIds);
+        const logRows = wardIds.length > 0
+            ? await query<{
+                log_id: string; student_id: string; log_date: string; hours: number | string; piece: string | null; notes: string | null;
+            }>(
+                `SELECT log_id, student_id, log_date::text AS log_date, hours, piece, notes
+                 FROM engagement.practice_logs
+                 WHERE tenant_id = $1 AND student_id = ANY($2::uuid[])
+                 ORDER BY log_date DESC, created_at DESC`,
+                [context.tenantId, wardIds]
+            )
+            : [];
+        for (const ward of household.wards) {
+            ward.scheduledTests = tests.get(ward.id) ?? [];
+            ward.practiceLogs = logRows
+                .filter(l => l.student_id === ward.id)
+                .map(l => ({
+                    logId: l.log_id,
+                    date: l.log_date,
+                    hours: Number(l.hours) || 0,
+                    piece: l.piece || null,
+                    notes: l.notes || null,
+                }));
+        }
         return ok(context, household);
     } catch (err) {
         return fail(err, context, req);
@@ -416,6 +439,30 @@ export async function POST(req: NextRequest) {
 
         switch (action) {
             case 'submit_practice_log': {
+                if (Array.isArray(body.entries)) {
+                    const valid = body.entries
+                        .map((e: any) => ({
+                            date: e?.date || null,
+                            hours: Number(e?.hours) || 0,
+                            piece: e?.piece || body.piece || null,
+                            notes: e?.notes || body.notes || null,
+                        }))
+                        .filter((e: any) => e.date && e.hours > 0);
+                    if (valid.length === 0) {
+                        return problem(context, req, 400, 'Validation Error', 'Enter hours (> 0) for at least one day.');
+                    }
+                    let lastResult: { totalHours: number } = { totalHours: 0 };
+                    let sumHours = 0;
+                    for (const entry of valid) {
+                        sumHours += entry.hours;
+                        lastResult = await callFn<{ totalHours: number }>('engagement.fn_practice_log_create',
+                            ...args, entry.date, entry.hours, entry.piece, entry.notes, context.actorId);
+                    }
+                    return ok(context, {
+                        message: `Weekly practice of ${sumHours} hrs across ${valid.length} day(s) logged for ${ward.preferredName}!`,
+                        ...lastResult,
+                    });
+                }
                 const hours = Number(body.hours);
                 const result = await callFn<{ totalHours: number }>('engagement.fn_practice_log_create',
                     ...args, body.date || null, hours, body.piece || null, body.notes || null, context.actorId);

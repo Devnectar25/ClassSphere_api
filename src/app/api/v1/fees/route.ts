@@ -362,22 +362,54 @@ export async function PUT(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'Plan ID and name are required.');
         }
 
+        const [existingPlan] = await query<{
+            course_id: string | null;
+            branch_id: string | null;
+            batch_id: string | null;
+            subject_applicability: string | null;
+            payment_mode: string | null;
+            installment_frequency: string | null;
+            installment_count: number | null;
+            effective_start_date: string | null;
+            effective_end_date: string | null;
+        }>(
+            `SELECT course_id, branch_id, batch_id, subject_applicability, payment_mode,
+                    installment_frequency, installment_count,
+                    effective_start_date::text, effective_end_date::text
+             FROM billing.fee_plans
+             WHERE plan_id = $1 AND tenant_id = $2`,
+            [planId, context.tenantId]
+        );
+        if (!existingPlan) {
+            return problem(context, req, 404, 'Not Found', 'Fee plan not found.');
+        }
+
+        const resolvedCourseId = courseId !== undefined ? (courseId || null) : existingPlan.course_id;
+        const resolvedBranchId = branchId !== undefined ? (branchId || null) : existingPlan.branch_id;
+        const resolvedBatchId = batchId !== undefined ? (batchId || null) : existingPlan.batch_id;
+        const resolvedSubjApp = subjectApplicability !== undefined ? String(subjectApplicability || 'all_subjects') : (existingPlan.subject_applicability || 'all_subjects');
+        const resolvedPayMode = paymentMode !== undefined ? String(paymentMode || 'one_time') : (existingPlan.payment_mode || 'one_time');
+        const resolvedInstFreq = resolvedPayMode === 'installment'
+            ? (installmentFrequency !== undefined ? String(installmentFrequency || 'monthly') : (existingPlan.installment_frequency || 'monthly'))
+            : null;
+        const resolvedInstCount = resolvedPayMode === 'installment'
+            ? Math.max(1, Math.min(36, Number(installmentCount !== undefined ? installmentCount : (existingPlan.installment_count || 3))))
+            : 1;
+        const resolvedStartDate = effectiveStartDate !== undefined ? (effectiveStartDate || null) : existingPlan.effective_start_date;
+        const resolvedEndDate = effectiveEndDate !== undefined ? (effectiveEndDate || null) : existingPlan.effective_end_date;
+
         const normalizedDiscType = discountType === 'flat' ? 'flat' : 'percent';
         const discPctVal = normalizedDiscType === 'percent' ? Math.max(0, Math.min(100, Number(discountPercent || 0))) : 0;
         const discAmtVal = normalizedDiscType === 'flat' ? Math.max(0, Number(discountAmount || 0)) : 0;
 
-        const normalizedSubjApp = String(subjectApplicability || 'all_subjects');
-        const normalizedPayMode = String(paymentMode || 'one_time');
-        const normalizedInstFreq = normalizedPayMode === 'installment' ? String(installmentFrequency || 'monthly') : null;
-        const instCount = normalizedPayMode === 'installment' ? Math.max(1, Math.min(36, Number(installmentCount || 3))) : 1;
-        if (effectiveStartDate && effectiveEndDate && String(effectiveEndDate) < String(effectiveStartDate)) {
+        if (resolvedStartDate && resolvedEndDate && String(resolvedEndDate) < String(resolvedStartDate)) {
             return problem(context, req, 400, 'Validation Error', 'Effective end date must be on or after the start date.');
         }
 
         const relErr = await validatePlanRelations(context.tenantId, {
-            branchId: branchId || null,
-            courseId: courseId || null,
-            batchId: batchId || null,
+            branchId: resolvedBranchId,
+            courseId: resolvedCourseId,
+            batchId: resolvedBatchId,
             items,
         });
         if (relErr) return problem(context, req, 400, 'Validation Error', relErr);
@@ -386,11 +418,11 @@ export async function PUT(req: NextRequest) {
         if (activeFlag) {
             const conflictName = await checkPlanConflict(context.tenantId, {
                 planId,
-                branchId: branchId || null,
-                courseId: courseId || null,
-                batchId: batchId || null,
-                effectiveStartDate: effectiveStartDate || null,
-                effectiveEndDate: effectiveEndDate || null,
+                branchId: resolvedBranchId,
+                courseId: resolvedCourseId,
+                batchId: resolvedBatchId,
+                effectiveStartDate: resolvedStartDate,
+                effectiveEndDate: resolvedEndDate,
             });
             if (conflictName) {
                 return problem(context, req, 409, 'Conflict', `An active fee plan ("${conflictName}") already exists for this branch/course/batch scope.`);
@@ -422,16 +454,16 @@ export async function PUT(req: NextRequest) {
                  discount_amount = $12
              WHERE plan_id = $13 AND tenant_id = $14`,
             [
-                courseId || null,
-                branchId || null,
-                batchId || null,
-                normalizedSubjApp,
-                normalizedPayMode,
-                normalizedInstFreq,
-                instCount,
+                resolvedCourseId,
+                resolvedBranchId,
+                resolvedBatchId,
+                resolvedSubjApp,
+                resolvedPayMode,
+                resolvedInstFreq,
+                resolvedInstCount,
                 dueDayOfMonth !== undefined ? Number(dueDayOfMonth) : null,
-                effectiveStartDate || null,
-                effectiveEndDate || null,
+                resolvedStartDate,
+                resolvedEndDate,
                 normalizedDiscType,
                 discAmtVal,
                 planId,
