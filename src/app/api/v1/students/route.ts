@@ -65,20 +65,25 @@ export async function GET(req: NextRequest) {
     // Fast next student ID suggestion endpoint
     if (searchParams.get('action') === 'next-id') {
         try {
+            const rawPrefix = (searchParams.get('prefix') || 'STUD')
+                .trim()
+                .toUpperCase()
+                .replace(/[^A-Z0-9_-]/g, '') || 'STUD';
+            const pattern = `^${rawPrefix}-([0-9]+)$`;
             const rows = await query<{ max_seq: number }>(
                 `SELECT COALESCE(MAX(
-                    CASE 
-                        WHEN enrollment_number ~* '^STUD-([0-9]+)$' THEN
-                            SUBSTRING(enrollment_number FROM '^STUD-([0-9]+)$')::INT
+                    CASE
+                        WHEN enrollment_number ~* $2 THEN
+                            SUBSTRING(enrollment_number FROM $2)::INT
                         ELSE 0
                     END
                 ), 0) + 1 AS max_seq
                 FROM academics.students
                 WHERE tenant_id = $1`,
-                [context.tenantId]
+                [context.tenantId, pattern]
             );
             let nextSeq = rows[0]?.max_seq || 1;
-            let candidate = `STUD-${String(nextSeq).padStart(2, '0')}`;
+            let candidate = `${rawPrefix}-${String(nextSeq).padStart(2, '0')}`;
             while (true) {
                 const dupCheck = await query<{ student_id: string }>(
                     `SELECT student_id FROM academics.students WHERE tenant_id = $1 AND enrollment_number = $2`,
@@ -86,7 +91,7 @@ export async function GET(req: NextRequest) {
                 );
                 if (dupCheck.length === 0) break;
                 nextSeq++;
-                candidate = `STUD-${String(nextSeq).padStart(2, '0')}`;
+                candidate = `${rawPrefix}-${String(nextSeq).padStart(2, '0')}`;
             }
             return ok(context, { nextId: candidate });
         } catch (err) {

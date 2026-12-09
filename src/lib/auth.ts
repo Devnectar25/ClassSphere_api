@@ -38,7 +38,7 @@ export function can(role: UserRole, permission: Permission) {
 }
 
 /** Academy types an academy can be created with (operator provisioning and self-service sign-up). */
-export const ACADEMY_TYPES = ['Tuition', 'Music', 'Sports', 'Dance', 'Arts', 'Test Prep', 'Language', 'Other'];
+export const ACADEMY_TYPES = ['Tuition', 'Music', 'Sports', 'Dance', 'Karate', 'Arts', 'Test Prep', 'Language', 'Other'];
 
 export function hashPassword(password: string) {
     const salt = randomBytes(16);

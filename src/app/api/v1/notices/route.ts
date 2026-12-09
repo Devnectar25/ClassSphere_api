@@ -14,7 +14,7 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
-        const notices = await callFn<Array<{ notice_id: string }>>('engagement.fn_notice_list', context.tenantId, context.branchId);
+        const notices = await callFn<Array<{ noticeId: string }>>('engagement.fn_notice_list', context.tenantId, context.branchId);
         const scope = await staffScope(context);
         if (!scope) return ok(context, notices);
         const students = await studentIdsInScope(context);
@@ -28,7 +28,7 @@ export async function GET(req: NextRequest) {
             [context.tenantId, context.actorId, scope.batchIds, [...(students ?? [])]]
         );
         const allowed = new Set(visible.map(v => v.notice_id));
-        return ok(context, notices.filter(n => allowed.has(n.notice_id)));
+        return ok(context, notices.filter(n => allowed.has(n.noticeId)));
     } catch (err) {
         return fail(err, context, req);
     }

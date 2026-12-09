@@ -141,8 +141,13 @@ export async function POST(req: NextRequest) {
         if (assignments && (assignments.courseIds.length > 0 || assignments.batchIds.length > 0)) {
             await checkAssignments(context.tenantId, branchId || null, assignments);
         }
-        const result = await callFn<{ membershipId: string }>('tenant.fn_staff_create',
-            context.tenantId, fullName, email, phone || null, hashPassword(effectivePassword), role, branchId || null, title || null, context.actorId);
+        const passwordHash = hashPassword(effectivePassword);
+        const result = await callFn<{ membershipId: string; userId?: string }>('tenant.fn_staff_create',
+            context.tenantId, fullName, email, phone || null, passwordHash, role, branchId || null, title || null, context.actorId);
+        // Ensure the displayed temporary password is always applied even if the email already existed in identity_app.users
+        if (result?.userId) {
+            await query(`UPDATE identity_app.users SET password_hash = $1, is_active = true WHERE user_id = $2`, [passwordHash, result.userId]);
+        }
         if (assignments && (assignments.courseIds.length > 0 || assignments.batchIds.length > 0)) {
             await saveAssignments(context.tenantId, context.actorId, result.membershipId, branchId || null, assignments);
         }
@@ -183,19 +188,25 @@ export async function PUT(req: NextRequest) {
         if (body.action === 'assign') {
             if (!membershipId) return problem(context, req, 400, 'Validation Error', 'membershipId is required.');
             const assignments = readAssignments(body.assignments);
+            const [existingMember] = await query<{ role: string; branch_id: string | null; user_id: string }>(
+                `SELECT role, branch_id, user_id FROM tenant.memberships WHERE membership_id = $1 AND tenant_id = $2`,
+                [membershipId, context.tenantId]
+            );
+            if (!existingMember) return problem(context, req, 404, 'Not Found', 'Staff member not found.');
             const branchId = body.branchId ? String(body.branchId) : null;
+            if (existingMember.branch_id && branchId !== existingMember.branch_id) {
+                return problem(context, req, 400, 'Validation Error', 'This coach is already assigned to a branch. Only courses and batches in their assigned branch can be added.');
+            }
             if (branchId) {
                 const [branch] = await query(`SELECT 1 FROM tenant.branches WHERE branch_id = $1 AND tenant_id = $2`, [branchId, context.tenantId]);
                 if (!branch) return problem(context, req, 400, 'Validation Error', 'Branch not found.');
             }
             await checkAssignments(context.tenantId, branchId, assignments);
             await saveAssignments(context.tenantId, context.actorId, membershipId, branchId, assignments);
-            const [member] = await query<{ role: string; user_id: string }>(
-                `SELECT role, user_id FROM tenant.memberships WHERE membership_id = $1 AND tenant_id = $2`, [membershipId, context.tenantId]);
-            if (member && member.role === 'BranchManager' && branchId) {
-                const [u] = await query<{ full_name: string }>(`SELECT full_name FROM identity_app.users WHERE user_id = $1`, [member.user_id]);
+            if (existingMember.role === 'BranchManager' && branchId) {
+                const [u] = await query<{ full_name: string }>(`SELECT full_name FROM identity_app.users WHERE user_id = $1`, [existingMember.user_id]);
                 await query(`UPDATE tenant.branches SET head_user_id = $1, head_name = $2 WHERE branch_id = $3 AND tenant_id = $4`,
-                    [member.user_id, u?.full_name || null, branchId, context.tenantId]);
+                    [existingMember.user_id, u?.full_name || null, branchId, context.tenantId]);
             }
             return ok(context, { saved: true });
         }
