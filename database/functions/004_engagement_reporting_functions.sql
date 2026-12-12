@@ -839,7 +839,8 @@ BEGIN
     FROM academics.enrollments e
     JOIN academics.batches b ON b.batch_id = e.batch_id
     JOIN identity_app.users u ON u.user_id = b.instructor_user_id
-    WHERE e.student_id = p_student_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
+    WHERE e.tenant_id = p_tenant_id AND b.tenant_id = p_tenant_id
+      AND e.student_id = p_student_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
     ORDER BY e.enrolled_at LIMIT 1;
 
     INSERT INTO engagement.advisory_bookings (tenant_id, student_id, mentor_user_id, slot_at, topic, requested_by_actor_id)

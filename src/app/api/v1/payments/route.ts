@@ -7,6 +7,7 @@ import {
     getStudentCourseFeeBreakdown,
     processCoursePayment
 } from '@/lib/billing/fee-installments';
+import { emitNotification } from '@/lib/notifications/service';
 
 /**
  * Payments & Receipts API
@@ -106,6 +107,24 @@ export async function POST(req: NextRequest) {
             gatewayPaymentId,
             idempotencyKey: context.idempotencyKey,
             recordedByActorId: context.actorId
+        });
+
+        const [stu] = await query<{ full_name: string; branch_id: string | null }>(
+            `SELECT TRIM(CONCAT(first_name, ' ', last_name)) AS full_name, branch_id FROM academics.students WHERE tenant_id = $1 AND student_id = $2`,
+            [context.tenantId, effectiveStudentId]
+        );
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: stu?.branch_id ?? context.restrictedBranchId ?? context.branchId,
+            module: 'payments',
+            eventType: 'payment.received',
+            title: 'Payment Received',
+            message: `Payment of ₹${numAmount.toLocaleString('en-IN')} received${stu?.full_name ? ` from ${stu.full_name}` : ''} via ${paymentMethod || 'Cash'}.`,
+            priority: 'normal',
+            entityType: 'payment',
+            entityId: invoiceId || effectiveStudentId,
+            link: '/dashboard/payments',
+            createdBy: context.actorId,
         });
 
         return ok(context, result);

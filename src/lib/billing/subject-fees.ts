@@ -89,7 +89,11 @@ export async function resolveCourseSubjects(
     const courseTuitionAmount = Number(course.tuition_amount);
     const courseHasSubjectFees = availableSubjects.some(s => s.feeAmount > 0);
     const selectedSum = fromMinor(selectedSubjects.reduce((sum, s) => sum + toMinor(s.feeAmount), 0));
-    const authoritativeCourseFee = courseHasSubjectFees ? selectedSum : courseTuitionAmount;
+    const authoritativeCourseFee = courseHasSubjectFees
+        ? selectedSum
+        : (availableSubjects.length > 0 && selectedSubjects.length > 0 && selectedSubjects.length < availableSubjects.length
+            ? Math.round((courseTuitionAmount * selectedSubjects.length) / availableSubjects.length)
+            : courseTuitionAmount);
 
     return {
         courseId: course.course_id,

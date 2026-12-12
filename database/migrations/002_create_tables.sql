@@ -223,6 +223,7 @@ CREATE TABLE IF NOT EXISTS academics.attendance_records (
 
 CREATE TABLE IF NOT EXISTS academics.absence_requests (
     request_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    request_group_id UUID NOT NULL DEFAULT gen_random_uuid(),
     tenant_id UUID NOT NULL REFERENCES tenant.organizations(tenant_id) ON DELETE CASCADE,
     student_id UUID NOT NULL REFERENCES academics.students(student_id) ON DELETE CASCADE,
     absence_date DATE NOT NULL,
