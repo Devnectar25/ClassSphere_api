@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 import { callFn, query } from '@/lib/db/db';
-import { generatePassword, hashPassword } from '@/lib/auth';
+import { DEFAULT_PARENT_PASSWORD, hashPassword } from '@/lib/auth';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 
@@ -18,7 +18,7 @@ export async function POST(req: NextRequest) {
         if (password && trimmed.length < 8) {
             return problem(context, req, 400, 'Validation Error', 'Passwords must be at least 8 characters.');
         }
-        const secret = trimmed || generatePassword();
+        const secret = trimmed || DEFAULT_PARENT_PASSWORD;
         const passwordHash = hashPassword(secret);
         const login = await callFn<{ email: string; userId?: string }>('academics.fn_guardian_portal_enable',
             context.tenantId, guardianId, passwordHash, context.actorId);

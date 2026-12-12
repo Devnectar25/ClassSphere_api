@@ -9,6 +9,7 @@ import {
     updateIdCardStatus,
     type StudentIdCardRecord,
 } from '@/lib/academics/id-cards';
+import { emitNotification } from '@/lib/notifications/service';
 
 /**
  * Digital Student ID Card Management API
@@ -183,6 +184,21 @@ export async function POST(req: NextRequest) {
                 }
             }
 
+            if (generatedCards.length > 0) {
+                await emitNotification({
+                    tenantId: context.tenantId,
+                    branchId: branchId ?? context.branchId,
+                    module: 'id_cards',
+                    eventType: 'id_card.bulk_generated',
+                    title: 'Student ID Cards Generated',
+                    message: `${generatedCards.length} student ID card${generatedCards.length === 1 ? '' : 's'} generated.`,
+                    priority: 'normal',
+                    entityType: 'id_card',
+                    link: '/dashboard/id-cards',
+                    createdBy: context.actorId,
+                });
+            }
+
             return ok(context, {
                 generatedCount: generatedCards.length,
                 skippedCount: skippedStudents.length,
@@ -207,6 +223,22 @@ export async function POST(req: NextRequest) {
 
         if (!res.card) {
             return problem(context, req, 400, 'Cannot Generate ID Card', res.skippedReason || 'Student is not eligible for an ID card.');
+        }
+
+        if (res.created) {
+            await emitNotification({
+                tenantId: context.tenantId,
+                branchId: context.restrictedBranchId ?? context.branchId,
+                module: 'id_cards',
+                eventType: 'id_card.generated',
+                title: 'Student ID Card Generated',
+                message: `ID card ${res.card.cardNumber} was generated.`,
+                priority: 'normal',
+                entityType: 'id_card',
+                entityId: res.card.cardId,
+                link: '/dashboard/id-cards',
+                createdBy: context.actorId,
+            });
         }
 
         return ok(context, { card: res.card, created: res.created }, res.created ? 201 : 200);

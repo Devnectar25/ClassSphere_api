@@ -52,6 +52,8 @@ export function hashPassword(password: string) {
  * The format remains identical for all parents, while each password is uniquely randomized.
  * Satisfies all complexity rules: uppercase, lowercase, special character (@), and numbers.
  */
+export const DEFAULT_PARENT_PASSWORD = 'Test@123';
+
 export function generatePassword(prefix: string = 'Parent'): string {
     const digits = randomInt(1000, 10000);
     return `${prefix}@${digits}`;

@@ -1,9 +1,10 @@
 import { NextRequest } from 'next/server';
 import { callFn, query } from '@/lib/db/db';
-import { generatePassword, hashPassword } from '@/lib/auth';
+import { DEFAULT_PARENT_PASSWORD, hashPassword } from '@/lib/auth';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { studentIdsInScope } from '@/lib/api/scope';
+import { emitNotification } from '@/lib/notifications/service';
 
 /**
  * Guardian Directory API — branch-scoped
@@ -143,9 +144,22 @@ export async function POST(req: NextRequest) {
         }
         const created = await callFn<{ guardianId: string }>('academics.fn_guardian_create',
             context.tenantId, firstName, lastName, relationship || 'Parent', phone, email, studentIds, context.actorId);
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: context.restrictedBranchId ?? context.branchId,
+            module: 'guardians',
+            eventType: 'guardian.created',
+            title: 'Guardian Registered',
+            message: `${firstName} ${lastName} (${relationship || 'Parent'}) was added as a guardian.`,
+            priority: 'low',
+            entityType: 'guardian',
+            entityId: created.guardianId,
+            link: '/dashboard/guardians',
+            createdBy: context.actorId,
+        });
         if (!createLogin) return ok(context, created, 201);
 
-        const password = generatePassword();
+        const password = DEFAULT_PARENT_PASSWORD;
         const login = await callFn<{ email: string }>('academics.fn_guardian_portal_enable',
             context.tenantId, created.guardianId, hashPassword(password), context.actorId);
         return ok(context, { ...created, credentials: { email: login.email, password } }, 201);
@@ -178,6 +192,19 @@ export async function PUT(req: NextRequest) {
             Array.isArray(studentIds) && studentIds.length > 0 ? studentIds : null,
             context.actorId
         );
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: context.restrictedBranchId ?? context.branchId,
+            module: 'guardians',
+            eventType: 'guardian.updated',
+            title: 'Guardian Profile Updated',
+            message: `Guardian profile for ${firstName.trim()} ${lastName.trim()} was updated.`,
+            priority: 'low',
+            entityType: 'guardian',
+            entityId: guardianId,
+            link: '/dashboard/guardians',
+            createdBy: context.actorId,
+        });
         return ok(context, result);
     } catch (err) {
         return fail(err, context, req);
