@@ -3,6 +3,7 @@ import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { invoiceIdsInScope } from '@/lib/api/scope';
+import { emitNotification } from '@/lib/notifications/service';
 
 /**
  * Invoices Ledger & Billing Cycle API
@@ -91,8 +92,20 @@ export async function POST(req: NextRequest) {
 
     try {
         const { cycleDate } = await req.json();
-        const result = await callFn('billing.fn_invoice_generate_cycle',
+        const result = await callFn<{ invoicesCreated?: number }>('billing.fn_invoice_generate_cycle',
             context.tenantId, cycleDate || new Date().toISOString().split('T')[0], context.actorId, context.idempotencyKey);
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: context.restrictedBranchId ?? context.branchId,
+            module: 'invoices',
+            eventType: 'invoice.cycle_generated',
+            title: 'Invoice Cycle Generated',
+            message: `Billing cycle processed${result?.invoicesCreated !== undefined ? ` (${result.invoicesCreated} invoices generated)` : ''}.`,
+            priority: 'normal',
+            entityType: 'invoice',
+            link: '/dashboard/invoices',
+            createdBy: context.actorId,
+        });
         return ok(context, result);
     } catch (err) {
         return fail(err, context, req);

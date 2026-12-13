@@ -4,6 +4,7 @@ import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { branchIdsInScope } from '@/lib/api/scope';
 import { hashPassword } from '@/lib/auth';
+import { emitNotification } from '@/lib/notifications/service';
 
 /**
  * Ensures that a Branch Manager is properly linked or created as a user with
@@ -229,6 +230,20 @@ export async function POST(req: NextRequest) {
                 isActive !== undefined ? Boolean(isActive) : true,
                 context.actorId
             );
+
+            await emitNotification({
+                tenantId: context.tenantId,
+                branchId: result.branchId,
+                module: 'branches',
+                eventType: 'branch.created',
+                title: 'New Branch Created',
+                message: `Branch "${name.trim()}" (${String(code).trim().toUpperCase()}) has been created.`,
+                priority: 'normal',
+                entityType: 'branch',
+                entityId: result.branchId,
+                link: '/dashboard/branches',
+                createdBy: context.actorId,
+            });
         }
 
         return ok(context, result, 201);
@@ -263,6 +278,20 @@ export async function PUT(req: NextRequest) {
             isActive !== undefined ? Boolean(isActive) : true,
             context.actorId
         );
+
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId,
+            module: 'branches',
+            eventType: 'branch.updated',
+            title: 'Branch Updated',
+            message: `Branch "${name.trim()}" (${String(code).trim().toUpperCase()}) details were updated.`,
+            priority: 'low',
+            entityType: 'branch',
+            entityId: branchId,
+            link: '/dashboard/branches',
+            createdBy: context.actorId,
+        });
 
         return ok(context, result);
     } catch (err) {

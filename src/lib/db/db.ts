@@ -30,9 +30,9 @@ function database(): Database {
             const pool = new Pool({
                 connectionString: process.env.DATABASE_URL,
                 ssl: isLocal ? false : { rejectUnauthorized: false },
-                max: 10,
+                max: 15,
                 idleTimeoutMillis: 30000,
-                connectionTimeoutMillis: 8000,
+                connectionTimeoutMillis: 15000,
                 keepAlive: true,
                 keepAliveInitialDelayMillis: 10000,
             });

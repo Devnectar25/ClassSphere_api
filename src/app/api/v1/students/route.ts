@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { callFn, query, withTransaction } from '@/lib/db/db';
-import { generatePassword, hashPassword } from '@/lib/auth';
+import { DEFAULT_PARENT_PASSWORD, hashPassword } from '@/lib/auth';
 import { authorize } from '@/lib/api/context';
 import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
@@ -13,6 +13,7 @@ import { parseDate, resolveFeePlanForCourse } from '@/lib/billing/fee-plans';
 import { parseFeePlanInput } from '@/lib/billing/fee-plans';
 import { executeCourseTransfer, listTransfers, type TransferResult, type TransferSummary } from '@/lib/billing/course-transfer';
 import { ensureStudentIdCard, syncIdCardOnStudentChange } from '@/lib/academics/id-cards';
+import { emitNotification } from '@/lib/notifications/service';
 import { generateReceiptNumber } from '@/lib/billing/fee-installments';
 import { calculateStudentCourseProgress } from '@/lib/academics/course-completion';
 import {
@@ -55,6 +56,22 @@ function matchesInstallments(filter: string, summary: InstallmentSummary | undef
     if (filter === 'paid') return Boolean(summary && summary.total > 0 && remaining === 0);
     if (filter === '3plus') return remaining >= 3;
     return remaining === Number(filter);
+}
+
+let welcomeKitColumnsEnsured = false;
+async function ensureWelcomeKitColumns() {
+    if (welcomeKitColumnsEnsured) return;
+    await query(`
+        ALTER TABLE academics.students
+            ADD COLUMN IF NOT EXISTS welcome_kit_selected BOOLEAN NOT NULL DEFAULT FALSE,
+            ADD COLUMN IF NOT EXISTS welcome_kit_template_id VARCHAR(120),
+            ADD COLUMN IF NOT EXISTS welcome_kit_template_name VARCHAR(200),
+            ADD COLUMN IF NOT EXISTS welcome_kit_fee_mode VARCHAR(40),
+            ADD COLUMN IF NOT EXISTS welcome_kit_fee NUMERIC(12,2) NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS welcome_kit_fee_status VARCHAR(30) NOT NULL DEFAULT 'none',
+            ADD COLUMN IF NOT EXISTS welcome_kit_issue_status VARCHAR(30) NOT NULL DEFAULT 'not_applicable'
+    `);
+    welcomeKitColumnsEnsured = true;
 }
 
 export async function GET(req: NextRequest) {
@@ -336,6 +353,23 @@ export async function GET(req: NextRequest) {
                     });
                 }
             }
+            await ensureWelcomeKitColumns();
+            const wkRows = await query<{
+                welcome_kit_selected: boolean;
+                welcome_kit_template_id: string | null;
+                welcome_kit_template_name: string | null;
+                welcome_kit_fee_mode: string | null;
+                welcome_kit_fee: string;
+                welcome_kit_fee_status: string;
+                welcome_kit_issue_status: string;
+            }>(
+                `SELECT welcome_kit_selected, welcome_kit_template_id, welcome_kit_template_name,
+                        welcome_kit_fee_mode, welcome_kit_fee::text, welcome_kit_fee_status, welcome_kit_issue_status
+                 FROM academics.students WHERE student_id = $1 AND tenant_id = $2`,
+                [studentIdParam, context.tenantId]
+            );
+            const wk = wkRows[0];
+
             return ok(context, {
                 student: {
                     studentId: student.student_id,
@@ -353,6 +387,15 @@ export async function GET(req: NextRequest) {
                     photo: student.photo,
                     createdAt: student.created_at
                 },
+                welcomeKit: wk ? {
+                    selected: Boolean(wk.welcome_kit_selected),
+                    templateId: wk.welcome_kit_template_id,
+                    templateName: wk.welcome_kit_template_name,
+                    feeMode: wk.welcome_kit_fee_mode,
+                    fee: Number(wk.welcome_kit_fee) || 0,
+                    feeStatus: wk.welcome_kit_fee_status || 'none',
+                    issueStatus: wk.welcome_kit_issue_status || 'not_applicable',
+                } : null,
                 enrollments: enrollments.map(e => {
                     const fin = financials.get(e.enrollment_id)!;
                     const totalFee = fin.courseFee;
@@ -1271,6 +1314,7 @@ export async function POST(req: NextRequest) {
 
         let createdEnrollmentId: string | null = null;
         let snapshottedSubjects: Array<{ subjectId: string; name: string; feeAmount: number; enrollmentSubjectId: string }> = [];
+
         if (result?.studentId && batchId) {
             const [enrRow] = await query<{ enrollment_id: string }>(
                 `SELECT enrollment_id FROM academics.enrollments WHERE tenant_id = $1 AND student_id = $2 AND batch_id = $3 ORDER BY enrolled_at DESC LIMIT 1`,
@@ -1286,7 +1330,13 @@ export async function POST(req: NextRequest) {
 
         // Process fee structure (One-time or Installments) or legacy fee status
         const feeStructure = body.feeStructure;
-        const baseTuitionAmount = resolvedSubjects?.courseHasSubjectFees
+        const hasSubjectAdjustedFee = Boolean(
+            resolvedSubjects && (
+                resolvedSubjects.courseHasSubjectFees ||
+                (resolvedSubjects.availableSubjects.length > 0 && resolvedSubjects.selectedSubjects.length < resolvedSubjects.availableSubjects.length)
+            )
+        );
+        const baseTuitionAmount = hasSubjectAdjustedFee && resolvedSubjects
             ? resolvedSubjects.authoritativeCourseFee
             : Number(feeStructure?.courseFee || resolvedSubjects?.courseTuitionAmount || 0);
         const resolvedPlan = resolvedCourseId && feeStructure
@@ -1301,9 +1351,23 @@ export async function POST(req: NextRequest) {
         const authoritativeCourseFee = resolvedPlan ? resolvedPlan.grossTotal : baseTuitionAmount;
         const manualDiscount = Math.max(0, Number(feeStructure?.discountAmount || 0));
         const authoritativeDiscount = manualDiscount > 0 ? manualDiscount : (resolvedPlan?.discount ?? 0);
-        const authoritativeFinalFee = (resolvedSubjects?.courseHasSubjectFees || (resolvedPlan && resolvedPlan.additionalHeadsTotal > 0))
+        const baseCourseFinalFee = (hasSubjectAdjustedFee || (resolvedPlan && resolvedPlan.additionalHeadsTotal > 0))
             ? Math.max(0, Math.round((authoritativeCourseFee - authoritativeDiscount) * 100) / 100)
-            : Number(feeStructure?.finalFee || 0);
+            : Math.max(0, Math.round((Number(feeStructure?.finalFee || 0) - (body.welcomeKit?.selected && body.welcomeKit?.kitFeeMode === 'Charged separately' ? (Number(body.welcomeKit?.kitFee) || 0) : 0)) * 100) / 100);
+
+        const rawWk = body.welcomeKit && typeof body.welcomeKit === 'object' ? body.welcomeKit : null;
+        const wkSelected = Boolean(rawWk?.selected);
+        const wkTemplateId = wkSelected && rawWk?.templateId ? String(rawWk.templateId).trim().slice(0, 120) : null;
+        const wkTemplateName = wkSelected && rawWk?.templateName ? String(rawWk.templateName).trim().slice(0, 200) : null;
+        const wkFeeMode = wkSelected ? (rawWk?.kitFeeMode === 'Charged separately' ? 'Charged separately' : 'Included in fee') : null;
+        const authoritativeKitFee = (wkSelected && wkFeeMode === 'Charged separately')
+            ? Math.max(0, Math.round((Number(rawWk?.kitFee) || 0) * 100) / 100)
+            : 0;
+        const authoritativeFinalFee = Math.round((baseCourseFinalFee + authoritativeKitFee) * 100) / 100;
+        let wkFeeStatus: string = !wkSelected ? 'none' : (authoritativeKitFee > 0 ? 'pending' : 'included');
+        const wkIssueStatus: string = wkSelected ? 'pending' : 'not_applicable';
+
+        await ensureWelcomeKitColumns();
 
         if (result?.studentId && feeStructure && (authoritativeFinalFee > 0 || (Array.isArray(feeStructure.installments) && feeStructure.installments.length > 0 && Number(feeStructure.finalFee) > 0))) {
             let courseTitle = feeStructure.courseTitle || resolvedSubjects?.courseTitle || '';
@@ -1372,6 +1436,8 @@ export async function POST(req: NextRequest) {
             let enrollmentPlanId: string | null = null;
             if (createdEnrollmentId && authoritativeFinalFee > 0) {
                 const paymentMode = feeStructure.paymentType === 'installment' && installments.length > 1 ? 'installment' : 'one_time';
+                const planCourseFee = Math.round((authoritativeFinalFee + authoritativeDiscount) * 100) / 100;
+                const planNetFee = Math.max(0, Math.round((planCourseFee - authoritativeDiscount) * 100) / 100);
                 const [planRow] = await query<{ enrollment_plan_id: string }>(
                     `INSERT INTO billing.enrollment_fee_plans (
                         tenant_id, student_id, enrollment_id, template_plan_id, payment_mode, frequency,
@@ -1392,10 +1458,10 @@ export async function POST(req: NextRequest) {
                         paymentMode,
                         paymentMode === 'installment' ? 'custom' : null,
                         installments.length,
-                        authoritativeCourseFee,
+                        planCourseFee,
                         authoritativeDiscount,
-                        authoritativeFinalFee,
-                        resolvedPlan?.additionalHeadsTotal ?? 0,
+                        planNetFee,
+                        (resolvedPlan?.additionalHeadsTotal ?? 0) + authoritativeKitFee,
                         resolvedPlan ? JSON.stringify({
                             planId: resolvedPlan.planId,
                             planName: resolvedPlan.planName,
@@ -1467,11 +1533,35 @@ export async function POST(req: NextRequest) {
                     ]
                 );
 
-                if (invRows[0]?.invoice_id && (snapshottedSubjects.length > 0 || (resolvedPlan?.additionalHeads.length ?? 0) > 0)) {
-                    await recordSubjectInvoiceItems(
-                        { query }, context.tenantId, invRows[0].invoice_id, snapshottedSubjects, instAmount, authoritativeFinalFee,
-                        resolvedPlan ? { tuitionFeeHeadId: resolvedPlan.tuitionFeeHeadId, additionalHeads: resolvedPlan.additionalHeads } : undefined
-                    );
+                if (invRows[0]?.invoice_id) {
+                    const invId = invRows[0].invoice_id;
+                    let kitAllocatedOnInv = 0;
+                    if (idx === 0 && authoritativeKitFee > 0) {
+                        const existingKitItem = await query<{ item_id: string }>(
+                            `SELECT item_id FROM billing.invoice_items WHERE invoice_id = $1 AND description LIKE 'Welcome Kit:%' LIMIT 1`,
+                            [invId]
+                        );
+                        if (existingKitItem.length === 0) {
+                            kitAllocatedOnInv = Math.min(instAmount, authoritativeKitFee);
+                            if (kitAllocatedOnInv > 0) {
+                                await query(
+                                    `INSERT INTO billing.invoice_items (tenant_id, invoice_id, item_type, description, amount)
+                                     VALUES ($1, $2, 'fee_head', $3, $4)`,
+                                    [context.tenantId, invId, `Welcome Kit: ${wkTemplateName || 'Starter Kit'}`.slice(0, 250), kitAllocatedOnInv]
+                                );
+                                if (paidAmount >= kitAllocatedOnInv) {
+                                    wkFeeStatus = 'paid';
+                                }
+                            }
+                        }
+                    }
+                    const tuitionPortion = Math.max(0, Math.round((instAmount - kitAllocatedOnInv) * 100) / 100);
+                    if (tuitionPortion > 0 && (snapshottedSubjects.length > 0 || (resolvedPlan?.additionalHeads.length ?? 0) > 0)) {
+                        await recordSubjectInvoiceItems(
+                            { query }, context.tenantId, invId, snapshottedSubjects, tuitionPortion, baseCourseFinalFee,
+                            resolvedPlan ? { tuitionFeeHeadId: resolvedPlan.tuitionFeeHeadId, additionalHeads: resolvedPlan.additionalHeads } : undefined
+                        );
+                    }
                 }
 
                 // Less than the first installment was collected: the rest joins the remaining installments
@@ -1595,7 +1685,7 @@ export async function POST(req: NextRequest) {
                     context.tenantId, gFirstName, gLastName, guardian.relationship || 'Parent', formattedGuardianPhone || guardian.phone, gEmail, [result.studentId], context.actorId);
 
                 if (guardian.createLogin && createdGuardian?.guardianId) {
-                    const password = generatePassword();
+                    const password = DEFAULT_PARENT_PASSWORD;
                     const login = await callFn<{ email: string }>('academics.fn_guardian_portal_enable',
                         context.tenantId, createdGuardian.guardianId, hashPassword(password), context.actorId);
                     guardianCredentials = { name: `${gFirstName} ${gLastName}`, email: login.email, password };
@@ -1603,10 +1693,68 @@ export async function POST(req: NextRequest) {
             }
         }
 
+        if (result?.studentId) {
+            await query(
+                `UPDATE academics.students
+                 SET welcome_kit_selected = $1,
+                     welcome_kit_template_id = $2,
+                     welcome_kit_template_name = $3,
+                     welcome_kit_fee_mode = $4,
+                     welcome_kit_fee = $5,
+                     welcome_kit_fee_status = $6,
+                     welcome_kit_issue_status = $7
+                 WHERE student_id = $8 AND tenant_id = $9`,
+                [
+                    wkSelected,
+                    wkTemplateId,
+                    wkTemplateName,
+                    wkFeeMode,
+                    authoritativeKitFee,
+                    wkFeeStatus,
+                    wkIssueStatus,
+                    result.studentId,
+                    context.tenantId,
+                ]
+            );
+        }
+
         if (result?.studentId && batchId) {
             await ensureStudentIdCard(context.tenantId, result.studentId, context.actorId, { mode: 'auto' }).catch(err => {
                 console.error('Auto ID card generation after student creation failed:', err);
             });
+        }
+
+        if (result?.studentId) {
+            const studentFullName = `${firstName} ${lastName}`.trim();
+            await emitNotification({
+                tenantId: context.tenantId,
+                branchId: branchId || context.restrictedBranchId || context.branchId || null,
+                batchId: batchId || null,
+                module: 'students',
+                eventType: 'student.registered',
+                title: 'New Student Registered',
+                message: `${studentFullName} (${result.enrollmentNumber || 'Enrolled'}) has been registered.`,
+                priority: 'normal',
+                entityType: 'student',
+                entityId: result.studentId,
+                link: '/dashboard/students',
+                createdBy: context.actorId,
+            });
+            if (wkSelected && wkIssueStatus === 'pending') {
+                await emitNotification({
+                    tenantId: context.tenantId,
+                    branchId: branchId || context.restrictedBranchId || context.branchId || null,
+                    module: 'welcome_kits',
+                    eventType: 'welcome_kit.pending',
+                    title: 'Welcome Kit Pending Issue',
+                    message: `Welcome kit${wkTemplateName ? ` (${wkTemplateName})` : ''} is pending issue for ${studentFullName}.`,
+                    priority: 'normal',
+                    entityType: 'welcome_kit',
+                    entityId: result.studentId,
+                    link: '/dashboard/welcome-kits',
+                    createdBy: context.actorId,
+                });
+            }
         }
 
         return ok(context, { ...result, credentials: guardianCredentials }, 201);
@@ -1934,7 +2082,176 @@ export async function PUT(req: NextRequest) {
             console.error('ID card sync after student update failed:', err);
         });
 
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: branchId || context.restrictedBranchId || context.branchId || null,
+            batchId: batchId || null,
+            module: 'students',
+            eventType: 'student.updated',
+            title: 'Student Profile Updated',
+            message: `Profile for ${firstName} ${lastName} was updated.`,
+            priority: 'low',
+            entityType: 'student',
+            entityId: studentId,
+            link: '/dashboard/students',
+            createdBy: context.actorId,
+        });
+
         return ok(context, { success: true, student: updateRes[0] });
+    } catch (err) {
+        return fail(err, context, req);
+    }
+}
+
+export async function PATCH(req: NextRequest) {
+    const context = await authorize(req, 'students.write');
+    if (context instanceof Response) return context;
+    try {
+        await ensureWelcomeKitColumns();
+        const body = await req.json();
+        const studentId = String(body.studentId ?? '').trim();
+        if (!studentId) {
+            return problem(context, req, 400, 'Validation Error', 'Student ID is required.');
+        }
+        await requireStudentInScope(context, studentId);
+
+        const action = String(body.action ?? 'updateWelcomeKit');
+        const currentRows = await query<{
+            welcome_kit_selected: boolean;
+            welcome_kit_template_id: string | null;
+            welcome_kit_template_name: string | null;
+            welcome_kit_fee_mode: string | null;
+            welcome_kit_fee: string;
+            welcome_kit_fee_status: string;
+            welcome_kit_issue_status: string;
+        }>(
+            `SELECT welcome_kit_selected, welcome_kit_template_id, welcome_kit_template_name,
+                    welcome_kit_fee_mode, welcome_kit_fee::text, welcome_kit_fee_status, welcome_kit_issue_status
+             FROM academics.students WHERE student_id = $1 AND tenant_id = $2`,
+            [studentId, context.tenantId]
+        );
+        if (currentRows.length === 0) {
+            return problem(context, req, 404, 'Not Found', 'Student not found.');
+        }
+        const current = currentRows[0];
+
+        if (action === 'updateWelcomeKitIssue') {
+            const rawStatus = String(body.issueStatus ?? 'pending');
+            const normalized = rawStatus === 'Fully Issued' || rawStatus === 'fully_issued'
+                ? 'fully_issued'
+                : rawStatus === 'Partially Issued' || rawStatus === 'partially_issued'
+                    ? 'partially_issued'
+                    : 'pending';
+            const tplId = body.templateId ? String(body.templateId).trim().slice(0, 120) : current.welcome_kit_template_id;
+            const tplName = body.templateName ? String(body.templateName).trim().slice(0, 200) : current.welcome_kit_template_name;
+            await query(
+                `UPDATE academics.students
+                 SET welcome_kit_selected = TRUE,
+                     welcome_kit_template_id = COALESCE($1, welcome_kit_template_id),
+                     welcome_kit_template_name = COALESCE($2, welcome_kit_template_name),
+                     welcome_kit_issue_status = $3,
+                     updated_at = clock_timestamp()
+                 WHERE student_id = $4 AND tenant_id = $5`,
+                [tplId, tplName, normalized, studentId, context.tenantId]
+            );
+            return ok(context, { success: true, issueStatus: normalized });
+        }
+
+        // action === 'updateWelcomeKit'
+        if (current.welcome_kit_issue_status === 'partially_issued' || current.welcome_kit_issue_status === 'fully_issued') {
+            return problem(context, req, 400, 'Conflict', 'Cannot change Welcome Kit selection after kit items have already been issued.');
+        }
+
+        const selected = Boolean(body.selected);
+        if (!selected) {
+            if (current.welcome_kit_fee_status === 'paid') {
+                return problem(context, req, 400, 'Conflict', 'Cannot remove Welcome Kit after its fee has already been paid.');
+            }
+            // Cancel only unpaid standalone Welcome Kit invoices; preserve paid/course invoices
+            await query(
+                `UPDATE billing.invoices
+                 SET status = 'cancelled'
+                 WHERE tenant_id = $1 AND student_id = $2
+                   AND designation LIKE 'Welcome Kit:%'
+                   AND COALESCE(paid_amount, 0) = 0
+                   AND status IN ('pending', 'overdue')`,
+                [context.tenantId, studentId]
+            );
+            await query(
+                `UPDATE academics.students
+                 SET welcome_kit_selected = FALSE,
+                     welcome_kit_template_id = NULL,
+                     welcome_kit_template_name = NULL,
+                     welcome_kit_fee_mode = NULL,
+                     welcome_kit_fee = 0,
+                     welcome_kit_fee_status = 'none',
+                     welcome_kit_issue_status = 'not_applicable',
+                     updated_at = clock_timestamp()
+                 WHERE student_id = $1 AND tenant_id = $2`,
+                [studentId, context.tenantId]
+            );
+            return ok(context, { success: true, selected: false, feeStatus: 'none', issueStatus: 'not_applicable' });
+        }
+
+        const tplId = body.templateId ? String(body.templateId).trim().slice(0, 120) : null;
+        const tplName = body.templateName ? String(body.templateName).trim().slice(0, 200) : 'Welcome Kit';
+        const feeMode = body.kitFeeMode === 'Charged separately' ? 'Charged separately' : 'Included in fee';
+        const kitFee = feeMode === 'Charged separately' ? Math.max(0, Math.round((Number(body.kitFee) || 0) * 100) / 100) : 0;
+
+        let nextFeeStatus = feeMode === 'Included in fee' || kitFee <= 0 ? 'included' : 'pending';
+        if (kitFee > 0) {
+            // Duplicate-charge guard: check if an active Welcome Kit line item already exists
+            const existingKitCharge = await query<{ invoice_id: string; status: string }>(
+                `SELECT i.invoice_id, i.status
+                 FROM billing.invoice_items it
+                 JOIN billing.invoices i ON i.invoice_id = it.invoice_id
+                 WHERE i.tenant_id = $1 AND i.student_id = $2
+                   AND it.description LIKE 'Welcome Kit:%'
+                   AND i.status <> 'cancelled'
+                 LIMIT 1`,
+                [context.tenantId, studentId]
+            );
+            if (existingKitCharge.length > 0) {
+                nextFeeStatus = existingKitCharge[0].status === 'paid' ? 'paid' : 'pending';
+            } else {
+                const now = new Date();
+                const yyyymm = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
+                const period = now.toLocaleString('en-US', { month: 'short', year: 'numeric' });
+                const invNo = `INV-${yyyymm}-WK-${Date.now().toString().slice(-4)}`;
+                const [inv] = await query<{ invoice_id: string }>(
+                    `INSERT INTO billing.invoices (
+                        tenant_id, invoice_number, student_id, billing_period,
+                        subtotal_amount, total_amount, paid_amount, balance_amount,
+                        due_date, status, designation, idempotency_key
+                    ) VALUES (
+                        $1, $2, $3, $4, $5, $5, 0, $5, CURRENT_DATE + 7, 'pending', $6, $7
+                    ) RETURNING invoice_id`,
+                    [context.tenantId, invNo, studentId, period, kitFee, `Welcome Kit: ${tplName}`.slice(0, 250), `welcome-kit-${studentId}-${Date.now()}`]
+                );
+                if (inv?.invoice_id) {
+                    await query(
+                        `INSERT INTO billing.invoice_items (tenant_id, invoice_id, item_type, description, amount)
+                         VALUES ($1, $2, 'fee_head', $3, $4)`,
+                        [context.tenantId, inv.invoice_id, `Welcome Kit: ${tplName}`.slice(0, 250), kitFee]
+                    );
+                }
+            }
+        }
+
+        await query(
+            `UPDATE academics.students
+             SET welcome_kit_selected = TRUE,
+                 welcome_kit_template_id = $1,
+                 welcome_kit_template_name = $2,
+                 welcome_kit_fee_mode = $3,
+                 welcome_kit_fee = $4,
+                 welcome_kit_fee_status = $5,
+                 welcome_kit_issue_status = 'pending',
+                 updated_at = clock_timestamp()
+             WHERE student_id = $6 AND tenant_id = $7`,
+            [tplId, tplName, feeMode, kitFee, nextFeeStatus, studentId, context.tenantId]
+        );
+        return ok(context, { success: true, selected: true, feeStatus: nextFeeStatus, issueStatus: 'pending' });
     } catch (err) {
         return fail(err, context, req);
     }

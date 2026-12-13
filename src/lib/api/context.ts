@@ -58,7 +58,9 @@ interface AccessState {
 
 // Short-lived cache so each request does not hit the database; cleared for a user when their status changes
 const ACCESS_TTL_MS = 10_000;
+const ACCESS_STALE_GRACE_MS = 60_000;
 const accessCache = new Map<string, { state: AccessState; at: number }>();
+const accessInFlight = new Map<string, Promise<AccessState>>();
 
 export function invalidateUserAccess(userId: string) {
     accessCache.delete(userId);
@@ -67,9 +69,34 @@ export function invalidateUserAccess(userId: string) {
 async function userAccess(userId: string): Promise<AccessState> {
     const cached = accessCache.get(userId);
     if (cached && Date.now() - cached.at < ACCESS_TTL_MS) return cached.state;
-    const state = await callFn<AccessState>('identity_app.fn_user_access_check', userId);
-    accessCache.set(userId, { state, at: Date.now() });
-    return state;
+
+    const pending = accessInFlight.get(userId);
+    if (pending) return pending;
+
+    const promise = (async () => {
+        try {
+            const state = await callFn<AccessState>('identity_app.fn_user_access_check', userId);
+            accessCache.set(userId, { state, at: Date.now() });
+            return state;
+        } catch (firstErr) {
+            await new Promise(r => setTimeout(r, 150));
+            try {
+                const state = await callFn<AccessState>('identity_app.fn_user_access_check', userId);
+                accessCache.set(userId, { state, at: Date.now() });
+                return state;
+            } catch (retryErr) {
+                if (cached && Date.now() - cached.at < ACCESS_STALE_GRACE_MS) {
+                    return cached.state;
+                }
+                throw retryErr ?? firstErr;
+            }
+        } finally {
+            accessInFlight.delete(userId);
+        }
+    })();
+
+    accessInFlight.set(userId, promise);
+    return promise;
 }
 
 /**

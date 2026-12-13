@@ -3,6 +3,17 @@ import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { batchInScope, requireStudentInScope, staffScope } from '@/lib/api/scope';
+import {
+    getAttendanceAudit,
+    getStaffDaily,
+    getStaffMonthly,
+    getStaffWeekly,
+    getStudentDaily,
+    getStudentMonthly,
+    getStudentWeekly,
+    saveStaffAttendance,
+    saveStudentAttendance,
+} from '@/lib/attendance/service';
 
 /**
  * Attendance Log, Daily Roll Call, Student & Staff Attendance API
@@ -18,6 +29,85 @@ export async function GET(req: NextRequest) {
     const studentId = params.get('studentId');
     const date = params.get('date');
     const type = params.get('type');
+    const mode = params.get('mode');
+    const branchId = params.get('branchId');
+    const courseId = params.get('courseId');
+    const subjectId = params.get('subjectId');
+    const month = params.get('month');
+    const userId = params.get('userId');
+
+    if (mode === 'student-daily' && date) {
+        try {
+            return ok(context, await getStudentDaily(context, { date, branchId, courseId, batchId, subjectId }));
+        } catch (err) {
+            return fail(err, context, req);
+        }
+    }
+
+    if (mode === 'student-weekly' && from && to) {
+        try {
+            return ok(context, await getStudentWeekly(context, { from, to, branchId, courseId, batchId, subjectId }));
+        } catch (err) {
+            return fail(err, context, req);
+        }
+    }
+
+    if (mode === 'student-monthly' && month) {
+        try {
+            if (studentId) await requireStudentInScope(context, studentId);
+            return ok(context, await getStudentMonthly(context, { month, branchId, courseId, batchId, subjectId, studentId }));
+        } catch (err) {
+            return fail(err, context, req);
+        }
+    }
+
+    if (mode === 'staff-daily' && date) {
+        if (context.actorRole === 'Instructor') {
+            return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance.');
+        }
+        try {
+            return ok(context, await getStaffDaily(context, { date, branchId }));
+        } catch (err) {
+            return fail(err, context, req);
+        }
+    }
+
+    if (mode === 'staff-weekly' && from && to) {
+        if (context.actorRole === 'Instructor') {
+            return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance.');
+        }
+        try {
+            return ok(context, await getStaffWeekly(context, { from, to, branchId }));
+        } catch (err) {
+            return fail(err, context, req);
+        }
+    }
+
+    if (mode === 'staff-monthly' && month) {
+        if (context.actorRole === 'Instructor') {
+            return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance.');
+        }
+        try {
+            return ok(context, await getStaffMonthly(context, { month, branchId, userId }));
+        } catch (err) {
+            return fail(err, context, req);
+        }
+    }
+
+    if (mode === 'audit' && date) {
+        const entityType = params.get('entityType') === 'staff' ? 'staff' : 'student';
+        const entityId = params.get('entityId');
+        if (!entityId) return problem(context, req, 400, 'Validation Error', 'entityId is required.');
+        if (entityType === 'staff' && context.actorRole === 'Instructor') {
+            return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance audit logs.');
+        }
+        try {
+            if (entityType === 'student') await requireStudentInScope(context, entityId);
+            return ok(context, { logs: await getAttendanceAudit(context, { entityType, entityId, date }) });
+        } catch (err) {
+            return fail(err, context, req);
+        }
+    }
 
     // Case 0: Staff Attendance Roll Call by branch and session date
     if (type === 'staff' && date) {
@@ -176,10 +266,10 @@ export async function POST(req: NextRequest) {
 
     try {
         const body = await req.json();
-        const { type, sessionDate, records, studentId, status, remarks } = body;
+        const { type, sessionDate, records, studentId, status, remarks, subjectId } = body;
         let batchId = body.batchId;
 
-        // Staff attendance bulk mark
+        // Staff attendance bulk/individual mark
         if (type === 'staff') {
             if (context.actorRole === 'Instructor') {
                 return problem(context, req, 403, 'Forbidden', 'Instructors cannot mark staff attendance.');
@@ -187,50 +277,7 @@ export async function POST(req: NextRequest) {
             if (!sessionDate || !Array.isArray(records)) {
                 return problem(context, req, 400, 'Validation Error', 'sessionDate and records array are required for staff attendance.');
             }
-
-            try {
-                await query(`
-                    CREATE TABLE IF NOT EXISTS tenant.staff_attendance_records (
-                        attendance_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                        tenant_id UUID NOT NULL,
-                        branch_id UUID,
-                        user_id UUID NOT NULL,
-                        session_date DATE NOT NULL,
-                        status VARCHAR(20) NOT NULL DEFAULT 'present' CHECK (status IN ('present', 'absent', 'excused', 'late')),
-                        remarks TEXT,
-                        recorded_by_actor_id UUID NOT NULL,
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-                        UNIQUE(tenant_id, user_id, session_date)
-                    );
-                `);
-
-                for (const r of records) {
-                    if (!r.userId || !r.status) continue;
-                    await query(`
-                        INSERT INTO tenant.staff_attendance_records (
-                            tenant_id, branch_id, user_id, session_date, status, remarks, recorded_by_actor_id
-                        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-                        ON CONFLICT (tenant_id, user_id, session_date)
-                        DO UPDATE SET
-                            status = EXCLUDED.status,
-                            remarks = EXCLUDED.remarks,
-                            recorded_by_actor_id = EXCLUDED.recorded_by_actor_id,
-                            created_at = clock_timestamp();
-                    `, [
-                        context.tenantId,
-                        r.branchId || null,
-                        r.userId,
-                        sessionDate,
-                        r.status,
-                        r.remarks || null,
-                        context.actorId
-                    ]);
-                }
-
-                return ok(context, { savedCount: records.length, sessionDate });
-            } catch (err) {
-                return fail(err, context, req);
-            }
+            return ok(context, await saveStaffAttendance(context, { sessionDate, records }));
         }
 
         let effectiveRecords = records;
@@ -257,12 +304,13 @@ export async function POST(req: NextRequest) {
         if (!batchId || !sessionDate || !Array.isArray(effectiveRecords)) {
             return problem(context, req, 400, 'Validation Error', 'batchId, sessionDate, and records (or studentId) are required.');
         }
-        if (!(await batchInScope(context, batchId))) {
-            return problem(context, req, 403, 'Forbidden', 'This batch is not available to you.');
-        }
 
-        const result = await callFn('academics.fn_attendance_mark_batch',
-            context.tenantId, batchId, sessionDate, JSON.stringify(effectiveRecords), context.actorId);
+        const result = await saveStudentAttendance(context, {
+            batchId,
+            sessionDate,
+            subjectId: subjectId || null,
+            records: effectiveRecords,
+        });
         return ok(context, result);
     } catch (err) {
         return fail(err, context, req);

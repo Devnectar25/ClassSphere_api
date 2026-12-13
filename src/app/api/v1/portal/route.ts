@@ -1,10 +1,12 @@
 import { NextRequest } from 'next/server';
+import { randomUUID } from 'node:crypto';
 import { callFn, query } from '@/lib/db/db';
 import { authorize, type RequestContext } from '@/lib/api/context';
 import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { staffScope, studentIdsInScope } from '@/lib/api/scope';
 import { scheduledTests } from '@/lib/portal-tests';
+import { emitNotification } from '@/lib/notifications/service';
 import { listStudentIdCards, type StudentIdCardRecord } from '@/lib/academics/id-cards';
 import {
     getStudentCourseFeeBreakdown,
@@ -36,6 +38,14 @@ interface Household {
     logoUrl?: string | null;
     notices?: Array<any>;
     achievementBoard?: Array<any>;
+    advisoryRequests?: Array<{
+        bookingId: string; studentId: string; studentName: string; mentorName: string | null;
+        slotAt: string; topic: string; status: string; createdAt: string;
+    }>;
+    absenceRequests?: Array<{
+        requestId: string; studentId: string; fromDate: string; toDate: string; reason: string;
+        makeupRequested: boolean; status: string; createdAt: string;
+    }>;
     wards: Array<{
         id: string;
         name: string;
@@ -406,6 +416,69 @@ export async function GET(req: NextRequest) {
                 [context.tenantId, wardIds]
             )
             : [];
+        const advisoryRows = wardIds.length > 0
+            ? await query<{
+                booking_id: string; student_id: string; student_name: string; mentor_name: string | null;
+                slot_at: string; topic: string; status: string; created_at: string;
+            }>(
+                `SELECT ab.booking_id, ab.student_id,
+                        concat_ws(' ', s.first_name, s.last_name) AS student_name,
+                        mentor.full_name AS mentor_name,
+                        ab.slot_at::text AS slot_at, ab.topic, ab.status, ab.created_at::text AS created_at
+                 FROM engagement.advisory_bookings ab
+                 JOIN academics.students s ON s.student_id = ab.student_id AND s.tenant_id = ab.tenant_id
+                 JOIN academics.student_guardian_links l ON l.tenant_id = ab.tenant_id
+                      AND l.student_id = ab.student_id AND l.guardian_id = $2
+                 LEFT JOIN identity_app.users mentor ON mentor.user_id = ab.mentor_user_id
+                 WHERE ab.tenant_id = $1 AND ab.student_id = ANY($3::uuid[])
+                 ORDER BY ab.created_at DESC`,
+                [context.tenantId, household.guardianId, wardIds]
+            )
+            : [];
+        const absenceRows = wardIds.length > 0
+            ? await query<{
+                request_id: string; student_id: string; from_date: string; to_date: string; reason: string;
+                makeup_requested: boolean; status: string; created_at: string;
+            }>(
+                `SELECT ar.request_group_id AS request_id, ar.student_id,
+                        MIN(ar.absence_date)::text AS from_date, MAX(ar.absence_date)::text AS to_date,
+                        MAX(ar.reason) AS reason, BOOL_OR(ar.makeup_requested) AS makeup_requested,
+                        CASE
+                            WHEN BOOL_AND(ar.status = 'submitted') THEN 'submitted'
+                            WHEN BOOL_AND(ar.status = 'approved') THEN 'approved'
+                            WHEN BOOL_AND(ar.status = 'rejected') THEN 'rejected'
+                            ELSE 'mixed'
+                        END AS status,
+                        MIN(ar.created_at)::text AS created_at
+                 FROM academics.absence_requests ar
+                 JOIN academics.student_guardian_links l ON l.tenant_id = ar.tenant_id
+                      AND l.student_id = ar.student_id AND l.guardian_id = $2
+                 WHERE ar.tenant_id = $1 AND ar.student_id = ANY($3::uuid[])
+                 GROUP BY ar.request_group_id, ar.student_id
+                 ORDER BY MIN(ar.absence_date) DESC, MIN(ar.created_at) DESC`,
+                [context.tenantId, household.guardianId, wardIds]
+            )
+            : [];
+        household.absenceRequests = absenceRows.map(row => ({
+            requestId: row.request_id,
+            studentId: row.student_id,
+            fromDate: row.from_date,
+            toDate: row.to_date,
+            reason: row.reason,
+            makeupRequested: row.makeup_requested,
+            status: row.status,
+            createdAt: row.created_at,
+        }));
+        household.advisoryRequests = advisoryRows.map(row => ({
+            bookingId: row.booking_id,
+            studentId: row.student_id,
+            studentName: row.student_name,
+            mentorName: row.mentor_name,
+            slotAt: row.slot_at,
+            topic: row.topic,
+            status: row.status,
+            createdAt: row.created_at,
+        }));
         for (const ward of household.wards) {
             ward.scheduledTests = tests.get(ward.id) ?? [];
             ward.practiceLogs = logRows
@@ -469,12 +542,62 @@ export async function POST(req: NextRequest) {
                 return ok(context, { message: `Practice session of ${hours} hrs logged for ${ward.preferredName}!`, ...result });
             }
             case 'request_absence': {
-                if (!body.date || !body.reason) {
-                    return problem(context, req, 400, 'Validation Error', 'date and reason are required.');
+                const fromDate = String(body.fromDate || body.date || '');
+                const toDate = String(body.toDate || fromDate);
+                const validDate = (value: string) => {
+                    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+                    const parsed = new Date(`${value}T00:00:00.000Z`);
+                    return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+                };
+                if (!fromDate || !toDate || !String(body.reason || '').trim()) {
+                    return problem(context, req, 400, 'Validation Error', 'fromDate, toDate, and reason are required.');
                 }
-                const result = await callFn('academics.fn_absence_request_create',
-                    ...args, body.date, body.reason, Boolean(body.makeupRequested), context.actorId);
-                return ok(context, { message: `Absence request for ${ward.preferredName} on ${body.date} submitted to registrar.`, result });
+                if (!validDate(fromDate) || !validDate(toDate) || toDate < fromDate) {
+                    return problem(context, req, 400, 'Validation Error', 'Choose valid dates, with the end date on or after the start date.');
+                }
+                const startMs = Date.parse(`${fromDate}T00:00:00.000Z`);
+                const endMs = Date.parse(`${toDate}T00:00:00.000Z`);
+                const dayCount = Math.floor((endMs - startMs) / 86_400_000) + 1;
+                if (dayCount > 31) {
+                    return problem(context, req, 400, 'Validation Error', 'An absence request can cover up to 31 days at a time.');
+                }
+                const requests: unknown[] = [];
+                const coachRows = await query<{ instructor_user_id: string }>(
+                    `SELECT DISTINCT b.instructor_user_id
+                     FROM academics.enrollments e
+                     JOIN academics.batches b ON b.tenant_id = e.tenant_id AND b.batch_id = e.batch_id
+                     WHERE e.tenant_id = $1 AND e.student_id = $2 AND e.status = 'active'
+                       AND b.instructor_user_id IS NOT NULL`,
+                    [context.tenantId, ward.id]
+                );
+                const coachIds = coachRows.map(row => row.instructor_user_id);
+                const requestGroupId = randomUUID();
+                for (let day = 0; day < dayCount; day++) {
+                    const absenceDate = new Date(startMs + day * 86_400_000).toISOString().slice(0, 10);
+                    const created = await callFn<{ requestId?: string; dateRequestId?: string }>('academics.fn_absence_request_create_grouped',
+                        ...args, absenceDate, String(body.reason).trim(), Boolean(body.makeupRequested), context.actorId, requestGroupId);
+                    requests.push(created);
+                }
+                const dateLabel = dayCount === 1 ? fromDate : `${fromDate} through ${toDate} (${dayCount} days)`;
+                await emitNotification({
+                    tenantId: context.tenantId,
+                    module: 'attendance',
+                    eventType: 'absence.submitted',
+                    title: 'New absence request',
+                    message: `${household.guardianName} requested an absence for ${ward.preferredName} ${dayCount === 1 ? `on ${fromDate}` : `from ${fromDate} through ${toDate}`}.`,
+                    priority: 'normal',
+                    entityType: 'absence_request',
+                    entityId: requestGroupId,
+                    link: '/dashboard/advisory-requests',
+                    metadata: { studentId: ward.id, requestId: requestGroupId, fromDate, toDate, dayCount },
+                    createdBy: context.actorId,
+                    recipientUserIds: coachIds,
+                });
+                return ok(context, {
+                    message: `Absence request for ${ward.preferredName} for ${dateLabel} submitted to the coach.`,
+                    requestId: requestGroupId,
+                    requests,
+                });
             }
 
             // Create Razorpay payment order for online payment; the amount is checked against the course dues

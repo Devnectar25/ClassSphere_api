@@ -3,6 +3,7 @@ import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { requireAssignedBatch, requireStudentInScope, staffScope, studentIdsInScope } from '@/lib/api/scope';
+import { emitNotification } from '@/lib/notifications/service';
 
 const NOTICE_TYPES = ['announcement', 'notice', 'alert', 'event', 'meeting'];
 
@@ -121,6 +122,25 @@ export async function POST(req: NextRequest) {
             );
         }
 
+        if (result?.noticeId && (status || 'published') === 'published') {
+            await emitNotification({
+                tenantId: context.tenantId,
+                branchId: context.branchId ?? branchId ?? null,
+                batchId: isIndividual ? null : targetBatchId || null,
+                module: 'notices',
+                eventType: isMeeting ? 'meeting.published' : isEvent ? 'event.published' : 'notice.published',
+                title: isMeeting ? `Meeting Scheduled: ${title}` : isEvent ? `Event Published: ${title}` : `Notice: ${title}`,
+                message: String(content).slice(0, 200),
+                priority: priority === 'urgent' ? 'urgent' : priority === 'high' ? 'high' : 'normal',
+                entityType: 'notice',
+                entityId: result.noticeId,
+                link: '/dashboard/notices',
+                targetAudience: targetAudience || 'all',
+                metadata: { noticeId: result.noticeId, noticeType: noticeType || 'notice' },
+                createdBy: context.actorId,
+            });
+        }
+
         return ok(context, result, 201);
     } catch (err) {
         return fail(err, context, req);
@@ -136,15 +156,40 @@ export async function PUT(req: NextRequest) {
         if (!noticeId) return problem(context, req, 400, 'Validation Error', 'noticeId is required.');
 
         if (action === 'publish') {
-            const [updated] = await query<{ notice_id: string }>(
+            const [updated] = await query<{
+                notice_id: string;
+                title: string;
+                content: string;
+                notice_type: string;
+                priority: string;
+                branch_id: string | null;
+                target_batch_id: string | null;
+                target_audience: string | null;
+            }>(
                 `UPDATE engagement.notices
                  SET status = 'published', published_at = now()
                  WHERE notice_id = $1 AND tenant_id = $2
                    AND ($3::uuid IS NULL OR branch_id IS NULL OR branch_id = $3::uuid)
-                 RETURNING notice_id`,
+                 RETURNING notice_id, title, content, notice_type, priority, branch_id, target_batch_id, target_audience`,
                 [noticeId, context.tenantId, context.branchId]
             );
             if (!updated) return problem(context, req, 404, 'Not Found', 'Notice not found.');
+            await emitNotification({
+                tenantId: context.tenantId,
+                branchId: updated.branch_id,
+                batchId: updated.target_batch_id,
+                module: 'notices',
+                eventType: updated.notice_type === 'meeting' ? 'meeting.published' : updated.notice_type === 'event' ? 'event.published' : 'notice.published',
+                title: updated.notice_type === 'meeting' ? `Meeting Scheduled: ${updated.title}` : `Notice: ${updated.title}`,
+                message: String(updated.content || '').slice(0, 200),
+                priority: updated.priority === 'urgent' ? 'urgent' : updated.priority === 'high' ? 'high' : 'normal',
+                entityType: 'notice',
+                entityId: updated.notice_id,
+                link: '/dashboard/notices',
+                targetAudience: updated.target_audience || 'all',
+                metadata: { noticeId: updated.notice_id, noticeType: updated.notice_type },
+                createdBy: context.actorId,
+            });
             return ok(context, { success: true, noticeId: updated.notice_id, status: 'published' });
         }
 

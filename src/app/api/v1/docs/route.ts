@@ -36,6 +36,14 @@ export async function GET() {
             '/invoices': { ...get('Invoice ledger, summary and aging'), ...post('Generate invoice cycle (Idempotency-Key required)') },
             '/payments': { ...get('Payment ledger and collection summary'), ...post('Post payment and generate receipt') },
             '/notices': { ...get('Notices and announcements'), ...post('Publish, schedule or draft a notice', '201') },
+            '/advisory-bookings': {
+                ...get('Advisory meeting requests assigned to the signed-in coach or visible staff scope'),
+                patch: { summary: 'Confirm or cancel a parent advisory request', responses: { '200': { description: 'Updated' } } },
+            },
+            '/absence-requests': {
+                ...get('Parent absence requests for students in the signed-in staff scope'),
+                patch: { summary: 'Approve or decline a parent absence request', responses: { '200': { description: 'Updated and parent notified' } } },
+            },
             '/achievements': get('Student achievements'),
             '/reports': get('Reports: type=dashboard|collection|aging|audit|platform'),
             '/portal': { ...get('Guardian household portal'), ...post('Portal actions: practice log, absence, payment, seats, advisory') },

@@ -4,6 +4,7 @@ import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { batchInScope, staffScope } from '@/lib/api/scope';
 import { billingError as ruleError, writeAudit } from '@/lib/billing/credit-ledger';
+import { emitNotification } from '@/lib/notifications/service';
 
 /** A course of one branch has its batches in that branch; an academy-wide course may have them anywhere. */
 async function checkBranch(tenantId: string, courseId: string, branchId: string) {
@@ -13,6 +14,22 @@ async function checkBranch(tenantId: string, courseId: string, branchId: string)
     if (course?.branch_id && course.branch_id !== branchId) throw ruleError('invalid', `${course.title.trim()} is a course of ${course.branch_name}. Its batches must be in that branch.`);
     const [branch] = await query(`SELECT 1 FROM tenant.branches WHERE tenant_id = $1 AND branch_id = $2`, [tenantId, branchId]);
     if (!branch) throw ruleError('invalid', 'Branch not found.');
+}
+
+/** A teacher assigned to a specific branch may only be assigned to batches in that branch. */
+async function checkInstructorBranch(tenantId: string, instructorUserId: string, branchId: string) {
+    const [staff] = await query<{ full_name: string | null; branch_id: string | null; branch_name: string | null }>(
+        `SELECT u.full_name, m.branch_id, b.name AS branch_name
+         FROM tenant.memberships m
+         JOIN identity_app.users u ON u.user_id = m.user_id
+         LEFT JOIN tenant.branches b ON b.branch_id = m.branch_id
+         WHERE m.tenant_id = $1 AND m.user_id = $2
+         LIMIT 1`,
+        [tenantId, instructorUserId]
+    );
+    if (staff?.branch_id && staff.branch_id !== branchId) {
+        throw ruleError('invalid', `${(staff.full_name || 'This teacher').trim()} is assigned to ${staff.branch_name || 'another branch'} and cannot be assigned to a batch in a different branch.`);
+    }
 }
 
 /**
@@ -51,7 +68,8 @@ export async function POST(req: NextRequest) {
         const [course] = await query<{ branch_id: string | null }>(`SELECT branch_id FROM academics.courses WHERE tenant_id = $1 AND course_id = $2`, [context.tenantId, courseId]);
         const effectiveBranchId = context.restrictedBranchId || branchId || course?.branch_id || context.branchId || null;
         if (effectiveBranchId) await checkBranch(context.tenantId, courseId, effectiveBranchId);
-        const result = await callFn('academics.fn_batch_create',
+        if (instructorUserId && effectiveBranchId) await checkInstructorBranch(context.tenantId, instructorUserId, effectiveBranchId);
+        const result = await callFn<{ batchId?: string }>('academics.fn_batch_create',
             context.tenantId,
             name.trim(),
             courseId,
@@ -65,6 +83,22 @@ export async function POST(req: NextRequest) {
             JSON.stringify(Array.isArray(schedules) ? schedules : []),
             context.actorId
         );
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: effectiveBranchId,
+            courseId,
+            batchId: result?.batchId ?? null,
+            instructorUserId: instructorUserId || null,
+            module: 'batches',
+            eventType: 'batch.created',
+            title: 'New Batch Created',
+            message: `Batch "${name.trim()}" has been created and scheduled.`,
+            priority: 'normal',
+            entityType: 'batch',
+            entityId: result?.batchId ?? null,
+            link: '/dashboard/batches',
+            createdBy: context.actorId,
+        });
         return ok(context, result, 201);
     } catch (err) {
         return fail(err, context, req);
@@ -99,6 +133,7 @@ export async function PUT(req: NextRequest) {
         }
         // An older batch may keep its branch until it or its course is changed
         if (newBranchId && (branchChanged || courseId !== current.course_id)) await checkBranch(context.tenantId, courseId, newBranchId);
+        if (instructorUserId && newBranchId) await checkInstructorBranch(context.tenantId, instructorUserId, newBranchId);
 
         const result = await callFn('academics.fn_batch_update',
             context.tenantId,
@@ -123,6 +158,22 @@ export async function PUT(req: NextRequest) {
                 });
             });
         }
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: newBranchId,
+            courseId,
+            batchId,
+            instructorUserId: instructorUserId || null,
+            module: 'batches',
+            eventType: 'batch.updated',
+            title: 'Batch Updated',
+            message: `Batch "${name.trim()}" details or schedule were updated.`,
+            priority: 'low',
+            entityType: 'batch',
+            entityId: batchId,
+            link: '/dashboard/batches',
+            createdBy: context.actorId,
+        });
         return ok(context, result);
     } catch (err) {
         return fail(err, context, req);

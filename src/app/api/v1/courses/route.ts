@@ -3,6 +3,14 @@ import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { staffScope } from '@/lib/api/scope';
+import { emitNotification } from '@/lib/notifications/service';
+
+let ageGroupColumnEnsured = false;
+async function ensureAgeGroupColumn() {
+    if (ageGroupColumnEnsured) return;
+    await query('ALTER TABLE academics.courses ADD COLUMN IF NOT EXISTS age_group VARCHAR(50)');
+    ageGroupColumnEnsured = true;
+}
 
 /**
  * Course Catalogue & Subjects API
@@ -12,13 +20,21 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
+        await ensureAgeGroupColumn();
         const branchParam = req.nextUrl.searchParams.get('branchId');
         const effectiveBranch = context.restrictedBranchId ?? ((branchParam && branchParam !== 'all' && branchParam !== 'academy_wide') ? branchParam : null);
 
-        const courses = await callFn<Array<{ courseId: string; branchId: string | null; batchCount: number; studentCount: number }>>('academics.fn_course_list', context.tenantId);
+        const courses = await callFn<Array<{ courseId: string; branchId: string | null; batchCount: number; studentCount: number; ageGroup?: string | null }>>('academics.fn_course_list', context.tenantId);
+        const ageRows = await query<{ course_id: string; age_group: string | null }>(
+            'SELECT course_id, age_group FROM academics.courses WHERE tenant_id = $1 AND age_group IS NOT NULL',
+            [context.tenantId]
+        );
+        const ageMap = new Map(ageRows.map(r => [r.course_id, r.age_group]));
+        const coursesWithAge = courses.map(c => ({ ...c, ageGroup: ageMap.get(c.courseId) ?? c.ageGroup ?? null }));
+
         const scope = await staffScope(context);
         const branch = effectiveBranch;
-        if (!scope && !branch && branchParam !== 'academy_wide') return ok(context, courses);
+        if (!scope && !branch && branchParam !== 'academy_wide') return ok(context, coursesWithAge);
 
         // Counted within the user's own branch and batches
         const counts = new Map((await query<{ course_id: string; batches: number; students: number }>(
@@ -26,7 +42,7 @@ export async function GET(req: NextRequest) {
              FROM academics.batches b LEFT JOIN academics.enrollments e ON e.batch_id = b.batch_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
              WHERE b.tenant_id = $1 AND ($2::uuid IS NULL OR b.branch_id = $2::uuid) AND ($3::uuid[] IS NULL OR b.batch_id = ANY($3::uuid[]))
              GROUP BY b.course_id`, [context.tenantId, branch, scope?.batchIds ?? null])).map(r => [r.course_id, r]));
-        return ok(context, courses
+        return ok(context, coursesWithAge
             .filter(c => {
                 if (branchParam === 'academy_wide') return !c.branchId;
                 return (scope ? scope.courseIds.includes(c.courseId) : !c.branchId || c.branchId === branch || counts.has(c.courseId));
@@ -96,7 +112,8 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'courses.write');
     if (context instanceof Response) return context;
     try {
-        const { title, code, category, level, durationMonths, tuitionAmount, billingPeriod, description, subjects, isActive, branchId, startDate, completionPolicy } = await req.json();
+        await ensureAgeGroupColumn();
+        const { title, code, category, level, ageGroup, durationMonths, tuitionAmount, billingPeriod, description, subjects, isActive, branchId, startDate, completionPolicy } = await req.json();
         if (!title?.trim() || !code?.trim() || !category?.trim()) {
             return problem(context, req, 400, 'Validation Error', 'Course title, code and category are required.');
         }
@@ -136,10 +153,11 @@ export async function POST(req: NextRequest) {
 
         const safeBranchId = context.restrictedBranchId || (branchId && branchId !== 'all' ? String(branchId).trim() : null);
         const safeStartDate = startDate && String(startDate).trim() ? String(startDate).trim() : null;
+        const safeAgeGroup = ageGroup !== undefined && ageGroup !== null && String(ageGroup).trim() ? String(ageGroup).trim().slice(0, 50) : null;
         if (result?.courseId) {
             await query(
-                'UPDATE academics.courses SET is_active = COALESCE($1, is_active), branch_id = $2, start_date = $3, completion_policy = CASE WHEN $4::boolean THEN $5::jsonb ELSE completion_policy END WHERE course_id = $6 AND tenant_id = $7',
-                [typeof isActive === 'boolean' ? isActive : null, safeBranchId, safeStartDate, completionPolicy !== undefined, JSON.stringify(completionPolicy || {}), result.courseId, context.tenantId]
+                'UPDATE academics.courses SET is_active = COALESCE($1, is_active), branch_id = $2, start_date = $3, age_group = $4, completion_policy = CASE WHEN $5::boolean THEN $6::jsonb ELSE completion_policy END WHERE course_id = $7 AND tenant_id = $8',
+                [typeof isActive === 'boolean' ? isActive : null, safeBranchId, safeStartDate, safeAgeGroup, completionPolicy !== undefined, JSON.stringify(completionPolicy || {}), result.courseId, context.tenantId]
             );
             for (const sub of parsed.subjects) {
                 await query(
@@ -148,6 +166,21 @@ export async function POST(req: NextRequest) {
                 );
             }
         }
+
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: context.restrictedBranchId || (branchId && branchId !== 'all' ? String(branchId).trim() : null),
+            courseId: result?.courseId,
+            module: 'courses',
+            eventType: 'course.created',
+            title: 'New Course Created',
+            message: `Course "${title.trim()}" (${cleanCode}) has been added.`,
+            priority: 'normal',
+            entityType: 'course',
+            entityId: result?.courseId,
+            link: '/dashboard/courses',
+            createdBy: context.actorId,
+        });
 
         return ok(context, result, 201);
     } catch (err) {
@@ -160,6 +193,7 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'courses.write');
     if (context instanceof Response) return context;
     try {
+        await ensureAgeGroupColumn();
         const body = await req.json();
         const { courseId, subject } = body;
         if (!courseId) {
@@ -172,7 +206,7 @@ export async function PUT(req: NextRequest) {
         }
 
         // Full course update
-        const { title, code, category, level, durationMonths, tuitionAmount, billingPeriod, description, isActive, subjects, branchId, startDate, completionPolicy } = body;
+        const { title, code, category, level, ageGroup, durationMonths, tuitionAmount, billingPeriod, description, isActive, subjects, branchId, startDate, completionPolicy } = body;
         if (!title?.trim() || !code?.trim() || !category?.trim()) {
             return problem(context, req, 400, 'Validation Error', 'Course title, code and category are required.');
         }
@@ -262,26 +296,44 @@ export async function PUT(req: NextRequest) {
             }
         }
 
-        if (branchId !== undefined || startDate !== undefined || completionPolicy !== undefined) {
+        if (branchId !== undefined || startDate !== undefined || completionPolicy !== undefined || ageGroup !== undefined) {
             if (context.restrictedBranchId && branchId && branchId !== 'all' && branchId !== context.restrictedBranchId) {
                 return problem(context, req, 403, 'Forbidden', 'Cannot move course to another branch.');
             }
             const safeBranchId = context.restrictedBranchId || (branchId && branchId !== 'all' ? String(branchId).trim() : null);
             const safeStartDate = startDate && String(startDate).trim() ? String(startDate).trim() : null;
+            const safeAgeGroup = ageGroup !== undefined && ageGroup !== null && String(ageGroup).trim() ? String(ageGroup).trim().slice(0, 50) : null;
             await query(
                 `UPDATE academics.courses 
                  SET branch_id = CASE WHEN $1::boolean THEN $2::uuid ELSE branch_id END,
                      start_date = CASE WHEN $3::boolean THEN $4::date ELSE start_date END,
-                     completion_policy = CASE WHEN $5::boolean THEN $6::jsonb ELSE completion_policy END
-                 WHERE course_id = $7 AND tenant_id = $8`,
+                     age_group = CASE WHEN $5::boolean THEN $6::varchar ELSE age_group END,
+                     completion_policy = CASE WHEN $7::boolean THEN $8::jsonb ELSE completion_policy END
+                 WHERE course_id = $9 AND tenant_id = $10`,
                 [
                     branchId !== undefined, safeBranchId,
                     startDate !== undefined, safeStartDate,
+                    ageGroup !== undefined, safeAgeGroup,
                     completionPolicy !== undefined, JSON.stringify(completionPolicy || {}),
                     courseId, context.tenantId
                 ]
             );
         }
+
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: context.restrictedBranchId || (branchId && branchId !== 'all' ? String(branchId).trim() : null),
+            courseId,
+            module: 'courses',
+            eventType: 'course.updated',
+            title: 'Course Updated',
+            message: `Course "${title.trim()}" (${cleanCode}) has been updated.`,
+            priority: 'low',
+            entityType: 'course',
+            entityId: courseId,
+            link: '/dashboard/courses',
+            createdBy: context.actorId,
+        });
 
         return ok(context, result, 200);
     } catch (err) {

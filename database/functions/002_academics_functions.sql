@@ -640,6 +640,56 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION academics.fn_absence_request_create_grouped(
+    p_tenant_id UUID,
+    p_guardian_id UUID,
+    p_student_id UUID,
+    p_absence_date DATE,
+    p_reason TEXT,
+    p_makeup_requested BOOLEAN,
+    p_actor_id UUID,
+    p_request_group_id UUID
+) RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = academics, audit, public
+AS $$
+DECLARE
+    v_request_id UUID;
+BEGIN
+    IF p_request_group_id IS NULL THEN
+        RAISE EXCEPTION 'Absence request group ID is required' USING ERRCODE = '22004';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM academics.student_guardian_links
+        WHERE tenant_id = p_tenant_id AND guardian_id = p_guardian_id AND student_id = p_student_id
+    ) THEN
+        RAISE EXCEPTION 'Student is not linked to this guardian' USING ERRCODE = 'P0002';
+    END IF;
+
+    INSERT INTO academics.absence_requests (
+        tenant_id, request_group_id, student_id, absence_date, reason,
+        makeup_requested, requested_by_actor_id
+    ) VALUES (
+        p_tenant_id, p_request_group_id, p_student_id, p_absence_date, p_reason,
+        COALESCE(p_makeup_requested, false), p_actor_id
+    ) RETURNING request_id INTO v_request_id;
+
+    INSERT INTO audit.compliance_logs (tenant_id, actor_id, action, entity_type, entity_id, correlation_id, details)
+    VALUES (
+        p_tenant_id, p_actor_id, 'attendance.absence_requested', 'student', p_student_id::text,
+        gen_random_uuid()::text,
+        jsonb_build_object(
+            'date', p_absence_date, 'reason', p_reason, 'makeupRequested', p_makeup_requested,
+            'requestGroupId', p_request_group_id
+        )
+    );
+
+    RETURN jsonb_build_object('success', true, 'requestId', p_request_group_id, 'dateRequestId', v_request_id);
+END;
+$$;
+
 -- Creates (or links) the guardian's portal sign-in and Guardian membership
 CREATE OR REPLACE FUNCTION academics.fn_guardian_portal_enable(
     p_tenant_id UUID,
