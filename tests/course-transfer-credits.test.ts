@@ -44,6 +44,8 @@ async function createUser(role: string) {
     const [row] = await query<{ user_id: string }>(
         `INSERT INTO identity_app.users (email, full_name, password_hash) VALUES ($1, $2, 'x') RETURNING user_id`,
         [`${role.toLowerCase()}.${randomUUID().slice(0, 8)}@example.com`, `${role} User`]);
+    // Every real session belongs to an active membership of the academy (checked by authorize)
+    await query(`INSERT INTO tenant.memberships (tenant_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, [tenantId, row.user_id, role]);
     return row.user_id;
 }
 
@@ -150,7 +152,7 @@ before(async () => {
     otherBranchId = other.branch_id;
     for (const role of ['TenantAdmin', 'Finance', 'Staff', 'Guardian', 'Instructor']) users[role] = await createUser(role);
     // Academy-wide front office: no branch, no assignments
-    await query(`INSERT INTO tenant.memberships (tenant_id, user_id, role) VALUES ($1, $2, 'Staff')`, [tenantId, users.Staff]);
+    await query(`INSERT INTO tenant.memberships (tenant_id, user_id, role) VALUES ($1, $2, 'Staff') ON CONFLICT DO NOTHING`, [tenantId, users.Staff]);
     // This academy lets Finance decide consumed fees by hand after the transfer; tests of the attendance rules set their own course policy
     await must(call(consumption.POST, 'POST', 'Finance', { body: { action: 'save_policy', method: 'manual', requireVerification: false } }));
     globalThis.fetch = (async (url: Json) => {

@@ -1,16 +1,29 @@
 import { NextRequest } from 'next/server';
-import { callFn, query } from '@/lib/db/db';
+import { callFn, query, withTransaction } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { staffScope } from '@/lib/api/scope';
 import { emitNotification } from '@/lib/notifications/service';
+import * as v from '@/lib/api/validate';
 
-let ageGroupColumnEnsured = false;
-async function ensureAgeGroupColumn() {
-    if (ageGroupColumnEnsured) return;
-    await query('ALTER TABLE academics.courses ADD COLUMN IF NOT EXISTS age_group VARCHAR(50)');
-    ageGroupColumnEnsured = true;
+const DUPLICATE_CODE = { courses_tenant_id_code_key: 'A course with this code already exists. Choose a different code.' };
+
+/** Course fields checked before anything is written, so a bad request never leaves a half-created course. */
+async function readCourseExtras(tenantId: string, body: Record<string, unknown>) {
+    v.requiredText(body.title, 'Course title', { min: 2, max: 200 });
+    v.requiredText(body.category, 'Category', { max: 100 });
+    const durationMonths = v.num(body.durationMonths, 'Duration (months)', { min: 1, max: 120, integer: true, optional: true });
+    v.num(body.tuitionAmount ?? 0, 'Total course fee', { min: 0, max: 9_999_999_999 });
+    const startDate = v.date(body.startDate, 'Start date', { optional: true });
+    const branchId = body.branchId && body.branchId !== 'all' ? v.uuid(body.branchId, 'Branch') : null;
+    if (branchId) {
+        const [b] = await query(`SELECT 1 FROM tenant.branches WHERE branch_id = $1 AND tenant_id = $2`, [branchId, tenantId]);
+        if (!b) v.invalid('The selected branch does not exist.');
+    }
+    return { durationMonths, startDate, branchId };
 }
+
+// academics.courses.age_group comes from migration 034 (it was added at runtime before)
 
 /**
  * Course Catalogue & Subjects API
@@ -20,7 +33,6 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
-        await ensureAgeGroupColumn();
         const branchParam = req.nextUrl.searchParams.get('branchId');
         const effectiveBranch = context.restrictedBranchId ?? ((branchParam && branchParam !== 'all' && branchParam !== 'academy_wide') ? branchParam : null);
 
@@ -112,11 +124,12 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'courses.write');
     if (context instanceof Response) return context;
     try {
-        await ensureAgeGroupColumn();
-        const { title, code, category, level, ageGroup, durationMonths, tuitionAmount, billingPeriod, description, subjects, isActive, branchId, startDate, completionPolicy } = await req.json();
+        const body = await req.json();
+        const { title, code, category, level, ageGroup, tuitionAmount, billingPeriod, description, subjects, isActive, completionPolicy } = body;
         if (!title?.trim() || !code?.trim() || !category?.trim()) {
             return problem(context, req, 400, 'Validation Error', 'Course title, code and category are required.');
         }
+        const { durationMonths, startDate: safeStartDate, branchId } = await readCourseExtras(context.tenantId, body);
 
         const cleanCode = String(code).trim().toUpperCase();
         if (cleanCode.length < 1 || cleanCode.length > 30) {
@@ -147,29 +160,33 @@ export async function POST(req: NextRequest) {
         if (subjectList.length === 0) {
             return problem(context, req, 400, 'Validation Error', 'Add at least one subject to the course.');
         }
-        const result = await callFn<{ courseId: string }>('academics.fn_course_create',
-            context.tenantId, title.trim(), cleanCode, category.trim(), cleanLevel, durationMonths ? Number(durationMonths) : null,
-            numericTuition, billingPeriod || 'monthly', description || null, subjectList, context.actorId);
-
-        const safeBranchId = context.restrictedBranchId || (branchId && branchId !== 'all' ? String(branchId).trim() : null);
-        const safeStartDate = startDate && String(startDate).trim() ? String(startDate).trim() : null;
+        const safeBranchId = context.restrictedBranchId || branchId;
         const safeAgeGroup = ageGroup !== undefined && ageGroup !== null && String(ageGroup).trim() ? String(ageGroup).trim().slice(0, 50) : null;
-        if (result?.courseId) {
-            await query(
-                'UPDATE academics.courses SET is_active = COALESCE($1, is_active), branch_id = $2, start_date = $3, age_group = $4, completion_policy = CASE WHEN $5::boolean THEN $6::jsonb ELSE completion_policy END WHERE course_id = $7 AND tenant_id = $8',
-                [typeof isActive === 'boolean' ? isActive : null, safeBranchId, safeStartDate, safeAgeGroup, completionPolicy !== undefined, JSON.stringify(completionPolicy || {}), result.courseId, context.tenantId]
-            );
-            for (const sub of parsed.subjects) {
-                await query(
-                    `UPDATE academics.course_subjects SET fee_amount = $1 WHERE course_id = $2 AND tenant_id = $3 AND lower(name) = lower($4)`,
-                    [sub.feeAmount, result.courseId, context.tenantId, sub.name]
+        // One transaction: the course, its branch/dates and subject fees are saved together or not at all
+        const result = await withTransaction(async tx => {
+            const [row] = await tx.query<{ result: { courseId?: string; course_id?: string } }>(
+                'SELECT academics.fn_course_create($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) AS result',
+                [context.tenantId, title.trim(), cleanCode, category.trim(), cleanLevel, durationMonths,
+                    numericTuition, billingPeriod || 'monthly', description || null, subjectList, context.actorId]);
+            const courseId = row?.result?.courseId ?? row?.result?.course_id;
+            if (courseId) {
+                await tx.query(
+                    'UPDATE academics.courses SET is_active = COALESCE($1, is_active), branch_id = $2, start_date = $3, age_group = $4, completion_policy = CASE WHEN $5::boolean THEN $6::jsonb ELSE completion_policy END WHERE course_id = $7 AND tenant_id = $8',
+                    [typeof isActive === 'boolean' ? isActive : null, safeBranchId, safeStartDate, safeAgeGroup, completionPolicy !== undefined, JSON.stringify(completionPolicy || {}), courseId, context.tenantId]
                 );
+                for (const sub of parsed.subjects) {
+                    await tx.query(
+                        `UPDATE academics.course_subjects SET fee_amount = $1 WHERE course_id = $2 AND tenant_id = $3 AND lower(name) = lower($4)`,
+                        [sub.feeAmount, courseId, context.tenantId, sub.name]
+                    );
+                }
             }
-        }
+            return { courseId: courseId as string };
+        });
 
         await emitNotification({
             tenantId: context.tenantId,
-            branchId: context.restrictedBranchId || (branchId && branchId !== 'all' ? String(branchId).trim() : null),
+            branchId: safeBranchId,
             courseId: result?.courseId,
             module: 'courses',
             eventType: 'course.created',
@@ -184,6 +201,8 @@ export async function POST(req: NextRequest) {
 
         return ok(context, result, 201);
     } catch (err) {
+        const dup = v.conflictMessage(err, DUPLICATE_CODE);
+        if (dup) return problem(context, req, 409, 'Conflict', dup);
         return fail(err, context, req);
     }
 }
@@ -193,7 +212,6 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'courses.write');
     if (context instanceof Response) return context;
     try {
-        await ensureAgeGroupColumn();
         const body = await req.json();
         const { courseId, subject } = body;
         if (!courseId) {
@@ -206,10 +224,11 @@ export async function PUT(req: NextRequest) {
         }
 
         // Full course update
-        const { title, code, category, level, ageGroup, durationMonths, tuitionAmount, billingPeriod, description, isActive, subjects, branchId, startDate, completionPolicy } = body;
+        const { title, code, category, level, ageGroup, tuitionAmount, billingPeriod, description, isActive, subjects, branchId, startDate, completionPolicy } = body;
         if (!title?.trim() || !code?.trim() || !category?.trim()) {
             return problem(context, req, 400, 'Validation Error', 'Course title, code and category are required.');
         }
+        const { durationMonths } = await readCourseExtras(context.tenantId, body);
 
         const cleanCode = String(code).trim().toUpperCase();
         if (cleanCode.length < 1 || cleanCode.length > 30) {
@@ -337,6 +356,8 @@ export async function PUT(req: NextRequest) {
 
         return ok(context, result, 200);
     } catch (err) {
+        const dup = v.conflictMessage(err, DUPLICATE_CODE);
+        if (dup) return problem(context, req, 409, 'Conflict', dup);
         return fail(err, context, req);
     }
 }

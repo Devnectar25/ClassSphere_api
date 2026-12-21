@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import { query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { signToken, verifyToken } from '@/lib/auth';
+import { signPurposeToken, verifyPurposeToken } from '@/lib/auth';
 
 const GOOGLE_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
 
@@ -52,14 +52,8 @@ export async function GET(req: NextRequest) {
         const stored = await getStoredTokens(context.tenantId);
         let authUrl: string | null = null;
         if (cfg.configured) {
-            const state = signToken({
-                sub: context.actorId,
-                name: 'google_oauth',
-                tid: context.tenantId,
-                role: context.actorRole,
-                bid: context.branchId,
-                pa: context.isPlatformAdmin,
-            });
+            // Only the academy and user ids, valid for 10 minutes; it is not a session token
+            const state = signPurposeToken('google_oauth', { tid: context.tenantId, sub: context.actorId }, 10 * 60);
             const params = new URLSearchParams({
                 client_id: cfg.clientId,
                 redirect_uri: cfg.redirectUri,
@@ -92,7 +86,7 @@ export async function POST(req: NextRequest) {
             if (!cfg.configured) {
                 return problem({ correlationId }, req, 400, 'Configuration Error', 'GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set in backend .env.');
             }
-            const claims = body.state ? verifyToken(String(body.state)) : null;
+            const claims = body.state ? verifyPurposeToken(String(body.state), 'google_oauth') : null;
             if (!claims?.tid) {
                 return problem({ correlationId }, req, 401, 'Unauthorized', 'Invalid OAuth state.');
             }

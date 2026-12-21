@@ -422,6 +422,25 @@ test('activity analytics summarise real module data for the dashboard and report
     assert.equal((await summary(finance)).status, 200);
 });
 
+test('events can be deleted with their entries, within the branch, and it is audited', async () => {
+    const academyWide = (await must(call('events', 'POST', admin, { body: { kind: 'tournament', title: 'Delete Me Open', eventDate: day(12) } }))).eventId;
+    const south1 = (await must(call('events', 'POST', admin, { body: { kind: 'tournament', title: 'South Meet', eventDate: day(12), branchId: south } }))).eventId;
+    await must(call('events', 'PUT', admin, { body: { eventId: south1, action: 'participants', participants: [{ studentId: S.Kabir }] } })).catch(() => null);
+    await fails(call('events', 'DELETE', instructor, { search: `?eventId=${south1}` }), 403);
+    await fails(call('events', 'DELETE', southManager, { search: `?eventId=${academyWide}` }), 403, /another branch/);
+    await fails(call('events', 'DELETE', admin, { search: '?eventId=not-an-id' }), 400, /not a valid id/);
+    await fails(call('events', 'DELETE', outsider, { search: `?eventId=${academyWide}` }), 404);
+    await must(call('events', 'DELETE', southManager, { search: `?eventId=${south1}` }));
+    await must(call('events', 'DELETE', admin, { search: `?eventId=${academyWide}` }));
+    const left = await query('SELECT 1 FROM activities.events WHERE event_id::text = ANY($1::text[])', [[academyWide, south1]]);
+    assert.equal(left.length, 0);
+    const entries = await query('SELECT 1 FROM activities.event_participants WHERE event_id = $1', [south1]);
+    assert.equal(entries.length, 0, 'entries go with the event');
+    const audit = await query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM audit.compliance_logs WHERE action = 'event.deleted' AND entity_id::text = ANY($1::text[])`, [[academyWide, south1]]);
+    assert.equal(audit[0].c, '2');
+    await fails(call('events', 'DELETE', admin, { search: `?eventId=${academyWide}` }), 404, /not found/i);
+});
+
 test('unauthenticated requests are refused everywhere', async () => {
     for (const path of Object.keys(api)) {
         const res = await api[path].GET(new NextRequest('http://localhost/x'));

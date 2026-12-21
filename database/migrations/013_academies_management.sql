@@ -1,7 +1,7 @@
 -- ============================================================================
 -- ClassSphere Migration: 013_academies_management.sql
 -- Academies Management: documents, location fields, suspension metadata,
--- Demo pending/rejected academies live in database/seed/001_demo_academies.sql.
+-- Development accounts live in database/seed/001_dev_seed.sql (npm run db:seed).
 -- Idempotent.
 -- ============================================================================
 

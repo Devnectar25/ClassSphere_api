@@ -3,6 +3,8 @@ import { verifyPassword } from '@/lib/auth';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 import { findUser, issueSession } from '@/lib/api/session';
 
+const BAD_LOGIN = 'Incorrect email/mobile number or password.';
+
 /**
  * Sign-in: email or mobile number + password → session token for the user's academy (or platform scope).
  * Traceability: TDD Section 12; PLT-004
@@ -28,15 +30,13 @@ export async function POST(req: NextRequest) {
             return fail(400, 'Validation Error', 'Enter a valid 10-digit mobile number or email address.');
         }
 
+        // The same answer for an unknown account and a wrong password, so sign-in cannot reveal who has an account
         const user = await findUser(identifier, null);
-        if (!user) {
-            return fail(404, 'Account Not Found', 'No account found with this email or mobile number. Please sign up first.');
+        if (!user || !verifyPassword(String(password), user.passwordHash)) {
+            return fail(401, 'Invalid Credentials', BAD_LOGIN);
         }
         if (!user.isActive) {
             return fail(403, 'Account Inactive', 'This account is inactive. Please contact your administrator.');
-        }
-        if (!verifyPassword(password, user.passwordHash)) {
-            return fail(401, 'Invalid Credentials', 'Incorrect password. Please try again.');
         }
         if (user.isSuspended) {
             return fail(403, 'Account Suspended', 'Your account has been suspended. Please contact ClassSphere support.');

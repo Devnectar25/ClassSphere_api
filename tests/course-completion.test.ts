@@ -26,6 +26,9 @@ async function createUser(role: string) {
         `INSERT INTO identity_app.users (email, full_name, password_hash) VALUES ($1, $2, 'x') RETURNING user_id`,
         [`${role.toLowerCase()}.${randomUUID().slice(0, 8)}@example.com`, `${role} User`]
     );
+    // Every real session belongs to an active membership of the academy (checked by authorize)
+    await query(`INSERT INTO tenant.memberships (tenant_id, user_id, role, branch_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+        [tenantId, row.user_id, role, role === 'BranchManager' ? branchId : null]);
     return row.user_id;
 }
 

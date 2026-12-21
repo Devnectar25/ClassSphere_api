@@ -6,7 +6,89 @@ import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { staffScope, studentIdsInScope } from '@/lib/api/scope';
 import { scheduledTests } from '@/lib/portal-tests';
-import { emitNotification } from '@/lib/notifications/service';
+import { academyManagerIds, emitNotification } from '@/lib/notifications/service';
+import { academyToday } from '@/lib/billing/course-period';
+
+type WardActivities = Record<'teams' | 'events' | 'memberships' | 'assessments' | 'equipment', unknown[]>;
+const EMPTY_ACTIVITIES: WardActivities = { teams: [], events: [], memberships: [], assessments: [], equipment: [] };
+
+/**
+ * The children's sports / activity records for the portal (QA S-020): teams, upcoming and recent fixtures and
+ * tournaments (entered, or played by their team), memberships, skill reports and equipment on loan.
+ */
+async function wardActivities(tenantId: string, wardIds: string[]) {
+    const out = new Map<string, WardActivities>();
+    if (wardIds.length === 0) return out;
+    const get = (id: string) => {
+        if (!out.has(id)) out.set(id, { teams: [], events: [], memberships: [], assessments: [], equipment: [] });
+        return out.get(id)!;
+    };
+    const today = await academyToday({ query }, tenantId);
+    const [teams, events, memberships, assessments, equipment] = await Promise.all([
+        query<{ student_id: string; name: string; discipline: string | null; position: string | null; jersey_number: number | null; is_captain: boolean; coach: string | null }>(
+            `SELECT tm.student_id, t.name, t.discipline, tm.position, tm.jersey_number, tm.is_captain, u.full_name AS coach
+             FROM activities.team_members tm JOIN activities.teams t ON t.team_id = tm.team_id
+             LEFT JOIN identity_app.users u ON u.user_id = t.coach_user_id
+             WHERE t.tenant_id = $1 AND tm.student_id = ANY($2::uuid[]) AND t.is_active ORDER BY t.name`, [tenantId, wardIds]),
+        query<{ student_id: string; event_id: string; kind: string; title: string; event_date: string; start_time: string | null; venue: string | null;
+                status: string; opponent: string | null; our_score: string | null; opponent_score: string | null; result: string | null; my_result: string | null }>(
+            `SELECT DISTINCT ON (x.student_id, e.event_id) x.student_id, e.event_id, e.kind, e.title, e.event_date::text, to_char(e.start_time, 'HH24:MI') AS start_time,
+                    e.venue, e.status, e.opponent, e.our_score, e.opponent_score, e.result, x.my_result
+             FROM activities.events e
+             JOIN (SELECT ep.event_id, ep.student_id, ep.result AS my_result FROM activities.event_participants ep
+                   UNION ALL
+                   SELECT ev.event_id, tm.student_id, NULL FROM activities.events ev JOIN activities.team_members tm ON tm.team_id = ev.team_id) x
+               ON x.event_id = e.event_id
+             WHERE e.tenant_id = $1 AND x.student_id = ANY($2::uuid[]) AND e.status <> 'cancelled'
+               AND e.event_date >= $3::date - 60 AND e.event_date <= $3::date + 90
+             ORDER BY x.student_id, e.event_id`, [tenantId, wardIds, today]),
+        query<{ student_id: string; plan_name: string; start_date: string; end_date: string; status: string; amount: string; days_left: number }>(
+            `SELECT student_id, plan_name, start_date::text, end_date::text,
+                    CASE WHEN status IN ('paused', 'cancelled') THEN status
+                         WHEN end_date < $3::date THEN 'expired'
+                         WHEN start_date > $3::date THEN 'upcoming'
+                         WHEN end_date <= $3::date + 7 THEN 'expiring' ELSE 'active' END AS status,
+                    amount::text, (end_date - $3::date) AS days_left
+             FROM activities.memberships WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) ORDER BY end_date DESC`, [tenantId, wardIds, today]),
+        query<{ student_id: string; title: string; kind: string; assessed_on: string; overall_score: string | null; current_level: string | null; result: string; scores: unknown }>(
+            `SELECT student_id, title, kind, assessed_on::text, overall_score::text, current_level, result, scores
+             FROM activities.assessments WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) AND kind = 'skill'
+             ORDER BY assessed_on DESC LIMIT 200`, [tenantId, wardIds]),
+        query<{ student_id: string; name: string; quantity: number; issued_on: string; due_on: string | null }>(
+            `SELECT x.student_id, i.name, x.quantity, x.issued_on::text, x.due_on::text
+             FROM activities.inventory_issues x JOIN activities.inventory_items i ON i.item_id = x.item_id
+             WHERE x.tenant_id = $1 AND x.student_id = ANY($2::uuid[]) AND x.status = 'issued' ORDER BY x.issued_on DESC`, [tenantId, wardIds]),
+    ]);
+    for (const r of teams) get(r.student_id).teams.push({ name: r.name, discipline: r.discipline, position: r.position, jerseyNumber: r.jersey_number, isCaptain: r.is_captain, coach: r.coach });
+    for (const r of events.sort((a, b) => a.event_date.localeCompare(b.event_date))) get(r.student_id).events.push({
+        eventId: r.event_id, kind: r.kind, title: r.title, date: r.event_date, startTime: r.start_time, venue: r.venue, status: r.status,
+        opponent: r.opponent, score: r.our_score && r.opponent_score ? `${r.our_score} – ${r.opponent_score}` : null, result: r.result, myResult: r.my_result,
+    });
+    for (const r of memberships) get(r.student_id).memberships.push({ planName: r.plan_name, startDate: r.start_date, endDate: r.end_date, status: r.status, amount: Number(r.amount), daysLeft: r.days_left });
+    for (const r of assessments) get(r.student_id).assessments.push({ title: r.title, date: r.assessed_on, overallScore: r.overall_score === null ? null : Number(r.overall_score), level: r.current_level, result: r.result, scores: r.scores });
+    for (const r of equipment) get(r.student_id).equipment.push({ name: r.name, quantity: r.quantity, issuedOn: r.issued_on, dueOn: r.due_on });
+    return out;
+}
+import * as v from '@/lib/api/validate';
+
+/** A practice day: a real date, not in the future and at most a year back; hours above 0 and up to 24 (DB check). */
+function checkPractice(date: unknown, hours: unknown, today: string) {
+    const day = v.date(date, 'Practice date') as string;
+    if (day > today) v.invalid('Practice can only be logged for today or earlier.');
+    if ((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86_400_000 > 366) {
+        v.invalid('Practice older than one year cannot be logged.');
+    }
+    const h = v.num(hours, 'Practice hours', { max: 24 }) as number;
+    if (h <= 0) v.invalid('Practice hours must be more than 0.');
+    if (Math.round(h * 10) !== h * 10) v.invalid('Practice hours can have at most one decimal place.');
+    return { day, hours: h };
+}
+
+/** Home branch of a child, used to route a parent's action to the right branch staff. */
+async function studentBranch(tenantId: string, studentId: string): Promise<string | null> {
+    const [row] = await query<{ branch_id: string | null }>(`SELECT branch_id FROM academics.students WHERE tenant_id = $1 AND student_id = $2`, [tenantId, studentId]);
+    return row?.branch_id ?? null;
+}
 import { listStudentIdCards, type StudentIdCardRecord } from '@/lib/academics/id-cards';
 import {
     getStudentCourseFeeBreakdown,
@@ -479,7 +561,9 @@ export async function GET(req: NextRequest) {
             status: row.status,
             createdAt: row.created_at,
         }));
+        const activities = await wardActivities(context.tenantId, wardIds);
         for (const ward of household.wards) {
+            (ward as unknown as Record<string, unknown>).activities = activities.get(ward.id) ?? EMPTY_ACTIVITIES;
             ward.scheduledTests = tests.get(ward.id) ?? [];
             ward.practiceLogs = logRows
                 .filter(l => l.student_id === ward.id)
@@ -490,6 +574,20 @@ export async function GET(req: NextRequest) {
                     piece: l.piece || null,
                     notes: l.notes || null,
                 }));
+        }
+        // Photos of the achievements already shown (the household function returns no photos); visibility is unchanged
+        type WithPhoto = { photoUrl?: string | null; bannerUrl?: string | null };
+        const own = household.wards.flatMap(w => ((w as unknown as { distinctions?: Array<{ id: string } & WithPhoto> }).distinctions ?? []));
+        const board = (household.achievementBoard ?? []) as Array<{ achievementId: string } & WithPhoto>;
+        const achievementIds = [...new Set([...own.map(d => d.id), ...board.map(b => b.achievementId)].filter(Boolean))];
+        if (achievementIds.length > 0) {
+            const photoRows = await query<{ achievement_id: string; photo_file_key: string | null; banner_file_key: string | null }>(
+                `SELECT achievement_id, photo_file_key, banner_file_key FROM engagement.achievements
+                 WHERE tenant_id = $1 AND achievement_id::text = ANY($2::text[]) AND (photo_file_key IS NOT NULL OR banner_file_key IS NOT NULL)`,
+                [context.tenantId, achievementIds]);
+            const photos = new Map(photoRows.map(r => [r.achievement_id, r]));
+            for (const d of own) { d.photoUrl = photos.get(d.id)?.photo_file_key ?? null; d.bannerUrl = photos.get(d.id)?.banner_file_key ?? null; }
+            for (const b of board) { b.photoUrl = photos.get(b.achievementId)?.photo_file_key ?? null; b.bannerUrl = photos.get(b.achievementId)?.banner_file_key ?? null; }
         }
         return ok(context, household);
     } catch (err) {
@@ -512,15 +610,15 @@ export async function POST(req: NextRequest) {
 
         switch (action) {
             case 'submit_practice_log': {
+                const practiceToday = await academyToday({ query }, context.tenantId);
                 if (Array.isArray(body.entries)) {
+                    // Days left blank are skipped; every day with hours must be valid
                     const valid = body.entries
-                        .map((e: any) => ({
-                            date: e?.date || null,
-                            hours: Number(e?.hours) || 0,
-                            piece: e?.piece || body.piece || null,
-                            notes: e?.notes || body.notes || null,
-                        }))
-                        .filter((e: any) => e.date && e.hours > 0);
+                        .filter((e: any) => e && e.hours !== undefined && e.hours !== null && String(e.hours).trim() !== '' && Number(e.hours) !== 0)
+                        .map((e: any) => {
+                            const checked = checkPractice(e.date, e.hours, practiceToday);
+                            return { date: checked.day, hours: checked.hours, piece: e?.piece || body.piece || null, notes: e?.notes || body.notes || null };
+                        });
                     if (valid.length === 0) {
                         return problem(context, req, 400, 'Validation Error', 'Enter hours (> 0) for at least one day.');
                     }
@@ -536,9 +634,9 @@ export async function POST(req: NextRequest) {
                         ...lastResult,
                     });
                 }
-                const hours = Number(body.hours);
+                const { day, hours } = checkPractice(body.date, body.hours, practiceToday);
                 const result = await callFn<{ totalHours: number }>('engagement.fn_practice_log_create',
-                    ...args, body.date || null, hours, body.piece || null, body.notes || null, context.actorId);
+                    ...args, day, hours, body.piece || null, body.notes || null, context.actorId);
                 return ok(context, { message: `Practice session of ${hours} hrs logged for ${ward.preferredName}!`, ...result });
             }
             case 'request_absence': {
@@ -561,12 +659,26 @@ export async function POST(req: NextRequest) {
                 if (dayCount > 31) {
                     return problem(context, req, 400, 'Validation Error', 'An absence request can cover up to 31 days at a time.');
                 }
+                // Absences are requested ahead of time, not for days already past
+                if (fromDate < await academyToday({ query }, context.tenantId)) {
+                    return problem(context, req, 400, 'Validation Error', 'Absence can only be requested for today or a future date.');
+                }
+                // One open or approved request per child and day
+                const taken = await query<{ day: string }>(
+                    `SELECT absence_date::text AS day FROM academics.absence_requests
+                     WHERE tenant_id = $1 AND student_id = $2 AND absence_date BETWEEN $3::date AND $4::date
+                       AND status NOT IN ('rejected', 'declined', 'cancelled')
+                     ORDER BY absence_date LIMIT 1`,
+                    [context.tenantId, ward.id, fromDate, toDate]);
+                if (taken.length > 0) {
+                    return problem(context, req, 409, 'Conflict', `An absence request for ${ward.preferredName} on ${taken[0].day} already exists.`);
+                }
                 const requests: unknown[] = [];
                 const coachRows = await query<{ instructor_user_id: string }>(
                     `SELECT DISTINCT b.instructor_user_id
                      FROM academics.enrollments e
                      JOIN academics.batches b ON b.tenant_id = e.tenant_id AND b.batch_id = e.batch_id
-                     WHERE e.tenant_id = $1 AND e.student_id = $2 AND e.status = 'active'
+                     WHERE e.tenant_id = $1 AND e.student_id = $2 AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
                        AND b.instructor_user_id IS NOT NULL`,
                     [context.tenantId, ward.id]
                 );
@@ -593,6 +705,19 @@ export async function POST(req: NextRequest) {
                     createdBy: context.actorId,
                     recipientUserIds: coachIds,
                 });
+                // The academy's admins see it too (in their bell), without duplicating it for the coaches
+                const managers = (await academyManagerIds(context.tenantId, await studentBranch(context.tenantId, ward.id)))
+                    .filter(id => !coachIds.includes(id));
+                if (managers.length > 0) {
+                    await emitNotification({
+                        tenantId: context.tenantId, module: 'attendance', eventType: 'absence.submitted',
+                        title: 'New absence request',
+                        message: `${household.guardianName} requested an absence for ${ward.preferredName} ${dayCount === 1 ? `on ${fromDate}` : `from ${fromDate} through ${toDate}`}.`,
+                        priority: 'normal', entityType: 'absence_request', entityId: requestGroupId, link: '/dashboard/advisory-requests',
+                        metadata: { studentId: ward.id, requestId: requestGroupId, fromDate, toDate, dayCount },
+                        createdBy: context.actorId, recipientUserIds: managers,
+                    });
+                }
                 return ok(context, {
                     message: `Absence request for ${ward.preferredName} for ${dateLabel} submitted to the coach.`,
                     requestId: requestGroupId,
@@ -650,13 +775,26 @@ export async function POST(req: NextRequest) {
                         },
                     });
                     if (!result) return problem(context, req, 404, 'Not Found', 'Payment order not found.');
+                    await emitNotification({
+                        tenantId: context.tenantId, module: 'payments', eventType: 'payment.online',
+                        title: 'Online payment received',
+                        message: `${household.guardianName} paid online for ${ward.preferredName}.`,
+                        entityType: 'student', entityId: ward.id, link: '/dashboard/payments', createdBy: context.actorId,
+                        dedupeKey: `payment:online:${String(body.razorpayPaymentId)}`,
+                        recipientUserIds: await academyManagerIds(context.tenantId, await studentBranch(context.tenantId, ward.id), { includeFinance: true }),
+                    });
                     return ok(context, result);
                 }
 
                 if (body.paymentMethod !== 'BankWire') {
                     return problem(context, req, 400, 'Validation Error', 'Online payments must be completed through the payment gateway.');
                 }
-                return ok(context, await declareManualPayment({
+                // Finance can only verify a transfer it can find: the bank reference (UTR) is required
+                const reference = String(body.paymentReference ?? '').trim();
+                if (!/^[A-Za-z0-9/-]{4,40}$/.test(reference)) {
+                    return problem(context, req, 400, 'Validation Error', 'Enter the bank transfer reference / UTR number (4–40 letters or digits).');
+                }
+                const declared = await declareManualPayment({
                     tenantId: context.tenantId,
                     studentId: ward.id,
                     enrollmentId: body.enrollmentId || null,
@@ -666,7 +804,16 @@ export async function POST(req: NextRequest) {
                     paymentReference: body.paymentReference ? String(body.paymentReference).trim() : undefined,
                     idempotencyKey: context.idempotencyKey,
                     actorId: context.actorId,
-                }));
+                });
+                // Finance must verify a declared bank transfer: tell them (and the admins) straight away
+                await emitNotification({
+                    tenantId: context.tenantId, module: 'payments', eventType: 'payment.declared', priority: 'high',
+                    title: 'Bank transfer to verify',
+                    message: `${household.guardianName} declared a bank transfer of ₹${Number(body.amount).toLocaleString('en-IN')} for ${ward.preferredName}. Please verify it.`,
+                    entityType: 'student', entityId: ward.id, link: '/dashboard/payments', createdBy: context.actorId,
+                    recipientUserIds: await academyManagerIds(context.tenantId, await studentBranch(context.tenantId, ward.id), { includeFinance: true }),
+                });
+                return ok(context, declared);
             }
 
             case 'claim_seats': {
@@ -678,8 +825,26 @@ export async function POST(req: NextRequest) {
                 if (!body.slotDate || !body.topic) {
                     return problem(context, req, 400, 'Validation Error', 'slotDate and topic are required.');
                 }
-                const result = await callFn<{ mentorName: string }>('engagement.fn_advisory_book',
+                const slotDay = v.date(body.slotDate, 'Advisory date') as string;
+                if (slotDay < await academyToday({ query }, context.tenantId)) {
+                    return problem(context, req, 400, 'Validation Error', 'Choose today or a future date for the advisory session.');
+                }
+                v.requiredText(body.topic, 'Topic', { min: 3, max: 300 });
+                const result = await callFn<{ mentorName: string; bookingId?: string }>('engagement.fn_advisory_book',
                     ...args, body.slotDate, body.topic, context.actorId);
+                await emitNotification({
+                    tenantId: context.tenantId, module: 'advisory', eventType: 'advisory.requested',
+                    title: 'New advisory request',
+                    message: `${household.guardianName} requested an advisory session for ${ward.preferredName} on ${body.slotDate}: "${String(body.topic).slice(0, 120)}".`,
+                    entityType: 'student', entityId: ward.id, link: '/dashboard/advisory-requests', createdBy: context.actorId,
+                    // The admins, the BranchManager and the mentor the session was booked with
+                    recipientUserIds: [
+                        ...await academyManagerIds(context.tenantId, await studentBranch(context.tenantId, ward.id)),
+                        ...(result.bookingId ? (await query<{ mentor_user_id: string | null }>(
+                            `SELECT mentor_user_id FROM engagement.advisory_bookings WHERE tenant_id = $1 AND booking_id = $2`,
+                            [context.tenantId, result.bookingId])).map(r => r.mentor_user_id).filter((id): id is string => Boolean(id)) : []),
+                    ],
+                });
                 return ok(context, {
                     message: `Advisory consultation with ${result.mentorName} requested for ${body.slotDate}. Topic: "${body.topic}".`,
                     ...result,

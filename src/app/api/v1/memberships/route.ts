@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
-import { callFn } from '@/lib/db/db';
+import { notifyGuardians } from '@/lib/notifications/service';
+import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
@@ -30,7 +31,14 @@ export async function POST(req: NextRequest) {
         const body = await req.json();
         if (!body?.studentId) return problem(context, req, 400, 'Validation Error', 'Select a member.');
         await requireStudentInScope(context, body.studentId);
-        return ok(context, await callFn('activities.fn_membership_create', context.tenantId, context.actorId, body), 201);
+        const result = await callFn('activities.fn_membership_create', context.tenantId, context.actorId, body);
+        await notifyGuardians({
+            tenantId: context.tenantId, studentIds: [String(body.studentId)], page: 'activities', module: 'fees',
+            eventType: 'membership.created.parent', title: 'Membership started',
+            message: `A "${String(body.planName ?? 'membership').slice(0, 80)}" membership was added for your child.`,
+            entityType: 'membership', createdBy: context.actorId,
+        });
+        return ok(context, result, 201);
     } catch (err) {
         return fail(err, context, req);
     }
@@ -49,7 +57,17 @@ export async function PUT(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'Renewal must be 1–36 whole months.');
         }
         await requireRecordInScope(context, 'membership', membershipId);
-        return ok(context, await callFn('activities.fn_membership_action', context.tenantId, context.actorId, membershipId, action, m));
+        const result = await callFn('activities.fn_membership_action', context.tenantId, context.actorId, membershipId, action, m);
+        const [row] = await query<{ student_id: string; plan_name: string }>(`SELECT student_id, plan_name FROM activities.memberships WHERE membership_id = $1`, [membershipId]);
+        if (row) {
+            const verb = { renew: 'renewed', pause: 'paused', resume: 'resumed', cancel: 'cancelled' }[action as string];
+            await notifyGuardians({
+                tenantId: context.tenantId, studentIds: [row.student_id], page: 'activities', module: 'fees',
+                eventType: `membership.${action}.parent`, title: `Membership ${verb}`,
+                message: `Your child's "${row.plan_name}" membership was ${verb}.`, entityType: 'membership', entityId: membershipId, createdBy: context.actorId,
+            });
+        }
+        return ok(context, result);
     } catch (err) {
         return fail(err, context, req);
     }

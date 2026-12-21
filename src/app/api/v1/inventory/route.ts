@@ -3,7 +3,7 @@ import { callFn } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { requireStudentInScope } from '@/lib/api/scope';
-import { branchForWrite, requireRecordInScope } from '@/lib/activities/scope';
+import { branchForWrite, requireRecordInScope, scopeActivityRows } from '@/lib/activities/scope';
 
 const KINDS = ['equipment', 'uniform', 'costume', 'instrument', 'kit'];
 
@@ -21,7 +21,8 @@ export async function GET(req: NextRequest) {
     try {
         const kind = req.nextUrl.searchParams.get('kind');
         if (kind && !KINDS.includes(kind)) return problem(context, req, 400, 'Validation Error', 'Unknown inventory type.');
-        return ok(context, await callFn('activities.fn_inventory_list', context.tenantId, context.branchId, kind || null));
+        const rows = await callFn<Array<Record<string, unknown>>>('activities.fn_inventory_list', context.tenantId, context.branchId, kind || null);
+        return ok(context, await scopeActivityRows(context, rows));
     } catch (err) {
         return fail(err, context, req);
     }

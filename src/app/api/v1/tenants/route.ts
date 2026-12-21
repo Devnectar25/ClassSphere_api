@@ -4,6 +4,7 @@ import { ACADEMY_TYPES, hashPassword } from '@/lib/auth';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { branchIdsInScope, staffScope } from '@/lib/api/scope';
+import * as v from '@/lib/api/validate';
 
 /**
  * Academy Workspace, Settings & Provisioning API
@@ -73,8 +74,29 @@ export async function PUT(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'Currency must be a valid 3-letter ISO currency code (e.g. INR, USD, EUR).');
         }
         const safeCurrency = typeof currency === 'string' ? currency.trim().toUpperCase() : null;
+        // Only the fields sent are changed, but every field sent must be valid (the UI's checks are repeated here)
+        const safeName = name === undefined || name === null ? null : v.requiredText(name, 'Academy name', { min: 2, max: 200 });
+        if (timezone !== undefined && timezone !== null && (typeof timezone !== 'string' || !v.isValidTimezone(timezone.trim()))) {
+            return problem(context, req, 400, 'Validation Error', 'Timezone must be a valid IANA timezone (e.g. Asia/Kolkata).');
+        }
+        if (settings !== undefined && settings !== null && (typeof settings !== 'object' || Array.isArray(settings))) {
+            return problem(context, req, 400, 'Validation Error', 'settings must be an object.');
+        }
+        if (settings) {
+            // Contact details are checked only when they change, so saving another settings section never fails on old data
+            const [current] = await query<{ settings: Record<string, unknown> | null }>(
+                `SELECT settings FROM tenant.organizations WHERE tenant_id = $1`, [context.tenantId]);
+            const changed = (key: string) => settings[key] && settings[key] !== current?.settings?.[key];
+            if (changed('email')) settings.email = v.email(settings.email, 'Contact email');
+            if (changed('phone')) settings.phone = v.phone(settings.phone, 'Contact phone');
+            for (const key of ['category', 'city', 'address', 'academicSession'] as const) {
+                if (settings[key] !== undefined && settings[key] !== null && settings[key] !== '') {
+                    settings[key] = v.text(settings[key], key, { max: 200, optional: true });
+                }
+            }
+        }
         const result = await callFn('tenant.fn_tenant_settings_update',
-            context.tenantId, name || null, safeCurrency, timezone || null, branding ?? null, settings ?? null, context.actorId);
+            context.tenantId, safeName, safeCurrency, typeof timezone === 'string' ? timezone.trim() : null, branding ?? null, settings ?? null, context.actorId);
         return ok(context, result);
     } catch (err) {
         return fail(err, context, req);

@@ -1,11 +1,19 @@
 import { NextRequest } from 'next/server';
 import { callFn, query, withTransaction } from '@/lib/db/db';
 import { generateRolePassword, hashPassword } from '@/lib/auth';
-import { authorize } from '@/lib/api/context';
+import { authorize, invalidateUserAccess } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { readAssignments, type StaffAssignments } from '@/lib/api/scope';
 import { billingError as ruleError, writeAudit } from '@/lib/billing/credit-ledger';
 import { syncBranchManager } from '@/app/api/v1/branches/route';
+import * as v from '@/lib/api/validate';
+import { readSalary, setSalary, type SalaryInput } from '@/lib/finance/payroll';
+import { can } from '@/lib/auth';
+import { assignBatchesToInstructor, compatibleBatches } from '@/lib/academics/instructor-assignment';
+import { emitNotification } from '@/lib/notifications/service';
+
+/** Roles an academy admin can give a user (same list as tenant.fn_staff_create). */
+const STAFF_ROLES = ['TenantAdmin', 'BranchManager', 'Finance', 'Instructor', 'Staff'];
 
 /** Courses and batches of a Staff user; they must exist in the academy and, with a branch, belong to it. */
 async function checkAssignments(tenantId: string, branchId: string | null, a: StaffAssignments) {
@@ -19,39 +27,43 @@ async function checkAssignments(tenantId: string, branchId: string | null, a: St
     if (branchId && courses.some(c => c.branch_id && c.branch_id !== branchId && !c.has_batch)) throw ruleError('invalid', 'A selected course belongs to another branch.');
 }
 
-async function saveAssignments(tenantId: string, actorId: string, membershipId: string, branchId: string | null, a: StaffAssignments) {
+/**
+ * Saves a Staff/Instructor member's branch and assignments.
+ * For Instructors, batches are linked only when `linkInstructorBatches` is set (creating the user with chosen batches).
+ * Otherwise (the "Eligible courses" access dialog) their batches are left exactly as they are: batches are changed only
+ * through Assign batches / the batch's Assign action, so a stale dialog can never un-assign anything (QA BUG-037).
+ */
+async function saveAssignments(tenantId: string, actorId: string, membershipId: string, branchId: string | null, input: StaffAssignments, linkInstructorBatches = false) {
+    let a = input;
     await withTransaction(async tx => {
         const [member] = await tx.query<{ role: string; branch_id: string | null; user_id: string; assignments: unknown }>(
             `SELECT role, branch_id, user_id, profile->'assignments' AS assignments FROM tenant.memberships WHERE membership_id = $1 AND tenant_id = $2 FOR UPDATE`, [membershipId, tenantId]);
         if (!member) throw ruleError('not_found', 'Staff member not found.');
         if (member.role !== 'Staff' && member.role !== 'Instructor') throw ruleError('invalid', 'Courses and batches are assigned to Staff or Instructor users.');
+        if (member.role === 'Instructor' && !linkInstructorBatches) {
+            a = { courseIds: input.courseIds, batchIds: readAssignments(member.assignments).batchIds };
+        }
+        // An instructor placed in a branch cannot keep teaching open batches of another branch
+        if (member.role === 'Instructor' && branchId) {
+            const [elsewhere] = await tx.query<{ name: string }>(
+                `SELECT name FROM academics.batches WHERE tenant_id = $1 AND instructor_user_id = $2 AND branch_id IS NOT NULL AND branch_id <> $3::uuid
+                   AND status NOT IN ('completed', 'cancelled', 'inactive') LIMIT 1`, [tenantId, member.user_id, branchId]);
+            if (elsewhere) throw ruleError('invalid', `This instructor still teaches "${elsewhere.name}" in another branch. Reassign that batch first.`);
+        }
         await tx.query(
             `UPDATE tenant.memberships SET branch_id = $3::uuid, profile = jsonb_set(COALESCE(profile, '{}'::jsonb), '{assignments}', $4::jsonb) WHERE membership_id = $1 AND tenant_id = $2`,
             [membershipId, tenantId, branchId, JSON.stringify(a)]);
 
-        // For instructors, assign selected batches to their user account
-        if (member.role === 'Instructor' && member.user_id) {
-            if (a.batchIds.length === 0) {
-                await tx.query(
-                    `UPDATE academics.batches SET instructor_user_id = NULL WHERE tenant_id = $1 AND instructor_user_id = $2`,
-                    [tenantId, member.user_id]
-                );
-            } else {
-                await tx.query(
-                    `UPDATE academics.batches SET instructor_user_id = NULL WHERE tenant_id = $1 AND instructor_user_id = $2 AND NOT (batch_id = ANY($3::uuid[]))`,
-                    [tenantId, member.user_id, a.batchIds]
-                );
-                await tx.query(
-                    `UPDATE academics.batches SET instructor_user_id = $2 WHERE tenant_id = $1 AND batch_id = ANY($3::uuid[])`,
-                    [tenantId, member.user_id, a.batchIds]
-                );
-            }
-        }
 
         await writeAudit(tx, {
             tenantId, actorId, action: 'staff.access_changed', entityType: 'membership', entityId: membershipId,
             details: { branchId, ...a, previous: { branchId: member.branch_id, ...readAssignments(member.assignments) } },
         });
+        return member;
+    }).then(async member => {
+        // Instructors teach through academics.batches.instructor_user_id: link the chosen batches with the shared,
+        // validated helper (it also keeps this membership's batchIds in step)
+        if (member.role === 'Instructor' && member.user_id && linkInstructorBatches) await assignBatchesToInstructor(tenantId, member.user_id, a.batchIds, actorId);
     });
 }
 
@@ -63,6 +75,16 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'staff.read');
     if (context instanceof Response) return context;
     try {
+        // Batches an instructor may teach (branch + eligible courses), for the "Assign Batches" action
+        if (req.nextUrl.searchParams.get('action') === 'compatible-batches') {
+            const membershipId = v.uuid(req.nextUrl.searchParams.get('membershipId'), 'Instructor') as string;
+            const [member] = await query<{ user_id: string; branch_id: string | null }>(
+                `SELECT user_id, branch_id FROM tenant.memberships WHERE membership_id = $1 AND tenant_id = $2`, [membershipId, context.tenantId]);
+            if (!member || (context.restrictedBranchId && member.branch_id !== context.restrictedBranchId)) {
+                return problem(context, req, 404, 'Not Found', 'Instructor not found.');
+            }
+            return ok(context, await compatibleBatches(context.tenantId, member.user_id));
+        }
         const branchParam = req.nextUrl.searchParams.get('branchId');
         const effectiveBranch = context.restrictedBranchId ?? ((branchParam && branchParam !== 'all') ? branchParam : (branchParam === 'all' || context.actorRole === 'TenantAdmin' ? null : context.branchId));
 
@@ -78,7 +100,8 @@ export async function GET(req: NextRequest) {
             [context.tenantId]
         );
         for (const ub of unlinkedBranches) {
-            await syncBranchManager(context.tenantId, ub.branch_id, ub.head_user_id, ub.head_name);
+            // Best-effort repair: a head that can no longer be linked (e.g. now another role) must not break the staff list
+            await syncBranchManager(context.tenantId, ub.branch_id, ub.head_user_id, ub.head_name).catch(() => undefined);
         }
 
         const staff = await callFn<Array<{ membershipId: string; role: string; batches: string | null }>>('tenant.fn_staff_list', context.tenantId, effectiveBranch);
@@ -129,13 +152,37 @@ export async function POST(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const body = await req.json();
-        const { fullName, email, phone, password, role, branchId, title } = body;
-        if (!fullName || !email || !role) {
+        const { password, role } = body;
+        if (!body.fullName || !body.email || !role) {
             return problem(context, req, 400, 'Validation Error', 'fullName, email and role are required.');
         }
-        const effectivePassword = password && String(password).trim() ? String(password).trim() : generateRolePassword(role);
-        if (effectivePassword.length < 8) {
-            return problem(context, req, 400, 'Validation Error', 'A temporary password of at least 8 characters is required.');
+        if (!STAFF_ROLES.includes(role)) {
+            return problem(context, req, 400, 'Validation Error', `Role must be one of: ${STAFF_ROLES.join(', ')}.`);
+        }
+        const fullName = v.requiredText(body.fullName, 'Full name', { min: 2, max: 150 });
+        const email = v.email(body.email) as string;
+        const phone = v.phone(body.phone, 'Phone number', { optional: true });
+        const branchId = v.uuid(body.branchId, 'Branch', { optional: true });
+        const title = v.text(body.title, 'Title', { max: 100, optional: true });
+        const chosenPassword = typeof password === 'string' ? password.trim() : '';
+        if (chosenPassword) {
+            const weak = v.passwordProblem(chosenPassword);
+            if (weak) return problem(context, req, 400, 'Validation Error', weak);
+        }
+        const effectivePassword = chosenPassword || generateRolePassword(role);
+        // Optional salary allocated while creating the user; validated before anything is saved.
+        // Only users who may manage payroll can allocate one (salaries are visible to admins and Finance only).
+        let salary: SalaryInput | null = null;
+        if (body.salary && typeof body.salary === 'object') {
+            if (!context.isPlatformAdmin && !can(context.actorRole, 'payroll.write')) {
+                return problem(context, req, 403, 'Forbidden', 'Your role cannot allocate salaries.');
+            }
+            salary = await readSalary(context.tenantId, body.salary);
+        }
+        // Sign-ins are global: never take over (or reset the password of) an account that already exists
+        const [existing] = await query(`SELECT 1 FROM identity_app.users WHERE lower(email) = $1 LIMIT 1`, [email]);
+        if (existing) {
+            return problem(context, req, 409, 'Conflict', 'A user with this email already has a ClassSphere sign-in. Use a different email address.');
         }
         const assignments = (role === 'Staff' || role === 'Instructor') ? readAssignments(body.assignments) : null;
         if (assignments && (assignments.courseIds.length > 0 || assignments.batchIds.length > 0)) {
@@ -149,7 +196,7 @@ export async function POST(req: NextRequest) {
             await query(`UPDATE identity_app.users SET password_hash = $1, is_active = true WHERE user_id = $2`, [passwordHash, result.userId]);
         }
         if (assignments && (assignments.courseIds.length > 0 || assignments.batchIds.length > 0)) {
-            await saveAssignments(context.tenantId, context.actorId, result.membershipId, branchId || null, assignments);
+            await saveAssignments(context.tenantId, context.actorId, result.membershipId, branchId || null, assignments, true);
         }
 
         if (role === 'BranchManager' && branchId) {
@@ -158,7 +205,11 @@ export async function POST(req: NextRequest) {
                 [u?.user_id || null, fullName.trim(), branchId, context.tenantId]);
         }
 
-        return ok(context, { ...result, temporaryPassword: effectivePassword, email, role, fullName }, 201);
+        if (salary) {
+            await withTransaction(tx => setSalary(tx, context.tenantId, { id: context.actorId, role: context.actorRole }, result.membershipId, salary));
+        }
+
+        return ok(context, { ...result, temporaryPassword: effectivePassword, email, role, fullName, salaryAllocated: Boolean(salary) }, 201);
     } catch (err) {
         return fail(err, context, req);
     }
@@ -184,6 +235,29 @@ export async function PUT(req: NextRequest) {
             const temporaryPassword = generateRolePassword(member.role);
             await query(`UPDATE identity_app.users SET password_hash = $1 WHERE user_id = $2`, [hashPassword(temporaryPassword), member.user_id]);
             return ok(context, { temporaryPassword, email: member.email, role: member.role, fullName: member.full_name });
+        }
+        // Give an instructor exactly these open batches (assign, take over from another instructor, or remove)
+        if (body.action === 'assign_batches') {
+            const membershipId = v.uuid(body.membershipId, 'Instructor') as string;
+            if (!Array.isArray(body.batchIds)) return problem(context, req, 400, 'Validation Error', 'batchIds must be a list.');
+            const [member] = await query<{ user_id: string; role: string; branch_id: string | null }>(
+                `SELECT user_id, role, branch_id FROM tenant.memberships WHERE membership_id = $1 AND tenant_id = $2`, [membershipId, context.tenantId]);
+            if (!member || (context.restrictedBranchId && member.branch_id !== context.restrictedBranchId)) {
+                return problem(context, req, 404, 'Not Found', 'Instructor not found.');
+            }
+            if (member.role !== 'Instructor') return problem(context, req, 400, 'Validation Error', 'Batches are assigned to Instructor users.');
+            const batchIds = body.batchIds.map((id: unknown) => v.uuid(id, 'Batch') as string);
+            const result = await assignBatchesToInstructor(context.tenantId, member.user_id, batchIds, context.actorId);
+            if (result.assigned.length > 0 || result.removed.length > 0) {
+                await emitNotification({
+                    tenantId: context.tenantId, branchId: member.branch_id, module: 'batches', eventType: 'instructor.batches_changed',
+                    title: 'Your batches were updated',
+                    message: `You now teach ${result.total} batch${result.total === 1 ? '' : 'es'}.`,
+                    entityType: 'membership', entityId: membershipId, link: '/dashboard/batches', createdBy: context.actorId,
+                    recipientUserIds: [member.user_id],
+                });
+            }
+            return ok(context, result);
         }
         if (body.action === 'assign') {
             if (!membershipId) return problem(context, req, 400, 'Validation Error', 'membershipId is required.');
@@ -215,16 +289,21 @@ export async function PUT(req: NextRequest) {
         }
         const res = await callFn('tenant.fn_membership_set_active', context.tenantId, membershipId, isActive, context.actorId);
 
-        // Also keep identity_app.users.is_active synchronized
+        // Sign-ins are global: deactivating someone here switches off their account only when they have no other
+        // active membership (another academy or role keeps working); activating always re-enables the account.
         const [member] = await query<{ user_id: string }>(
             `SELECT user_id FROM tenant.memberships WHERE membership_id = $1 AND tenant_id = $2`,
             [membershipId, context.tenantId]
         );
         if (member?.user_id) {
             await query(
-                `UPDATE identity_app.users SET is_active = $1 WHERE user_id = $2`,
-                [isActive, member.user_id]
+                `UPDATE identity_app.users u SET is_active = $1
+                 WHERE u.user_id = $2
+                   AND ($1 OR (NOT u.is_platform_admin AND NOT EXISTS (
+                        SELECT 1 FROM tenant.memberships m WHERE m.user_id = u.user_id AND m.is_active AND m.membership_id <> $3)))`,
+                [isActive, member.user_id, membershipId]
             );
+            invalidateUserAccess(member.user_id);
         }
 
         return ok(context, res);

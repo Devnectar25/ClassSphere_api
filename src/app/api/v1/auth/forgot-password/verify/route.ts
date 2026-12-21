@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyResetChallenge } from '@/lib/auth';
+import { passwordVersion, verifyResetChallenge } from '@/lib/auth';
+import { findUser } from '@/lib/api/session';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 
 /**
@@ -32,6 +33,11 @@ export async function POST(req: NextRequest) {
                 return fail(400, 'Invalid OTP', 'Incorrect OTP. Please try again.');
             }
             return fail(400, 'Invalid Reset Session', 'Reset session is invalid. Please send a new OTP.');
+        }
+
+        const user = await findUser(null, challenge.userId);
+        if (!user || passwordVersion(user.passwordHash) !== challenge.pv) {
+            return fail(400, 'Invalid Reset Session', 'This code has already been used. Please request a new one.');
         }
 
         return NextResponse.json({

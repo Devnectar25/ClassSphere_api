@@ -135,3 +135,25 @@ export async function branchIdsInScope(context: RequestContext): Promise<Set<str
         `SELECT DISTINCT branch_id FROM academics.batches WHERE tenant_id = $1 AND batch_id = ANY($2::uuid[]) AND branch_id IS NOT NULL`, [context.tenantId, scope.batchIds]);
     return new Set(rows.map(r => r.branch_id));
 }
+
+/**
+ * Refuses a guardian (parent) outside the user's reach: for branch-restricted users and Staff/Instructors, at least one
+ * of the guardian's children must be a student they can reach. Unrestricted users pass; an unknown guardian is left to
+ * the caller (404).
+ */
+export async function requireGuardianInScope(context: RequestContext, guardianId: string) {
+    if (!context.restrictedBranchId && !(await staffScope(context))) return;
+    const children = await query<{ student_id: string }>(
+        `SELECT student_id FROM academics.student_guardian_links WHERE tenant_id = $1 AND guardian_id::text = $2`,
+        [context.tenantId, guardianId]);
+    for (const c of children) {
+        try {
+            await requireStudentInScope(context, c.student_id);
+            return;
+        } catch {
+            // try the next child
+        }
+    }
+    const [exists] = await query(`SELECT 1 FROM academics.guardians WHERE tenant_id = $1 AND guardian_id::text = $2`, [context.tenantId, guardianId]);
+    if (exists) throw forbidden('This guardian belongs to another branch.');
+}

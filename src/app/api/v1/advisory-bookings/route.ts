@@ -150,7 +150,7 @@ export async function PATCH(req: NextRequest) {
             priority: 'normal',
             entityType: 'advisory_booking',
             entityId: booking.booking_id,
-            link: '/portal',
+            link: '/portal?page=advisory',
             metadata: { bookingId: booking.booking_id, studentId: booking.student_id, status: nextStatus, topic: booking.topic },
             createdBy: context.actorId,
             recipientUserIds: [booking.requested_by_actor_id],

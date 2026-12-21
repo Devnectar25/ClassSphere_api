@@ -1,7 +1,8 @@
 import { NextRequest } from 'next/server';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { batchInScope, staffScope } from '@/lib/api/scope';
+import { batchInScope, requireStudentInScope, staffScope } from '@/lib/api/scope';
+import { query } from '@/lib/db/db';
 import {
     calculateStudentCourseProgress,
     listCourseCompletionCandidates,
@@ -32,7 +33,8 @@ export async function GET(req: NextRequest) {
             return ok(context, progress);
         }
 
-        const branchId = searchParams.get('branchId') || undefined;
+        // A branch-restricted user always sees their own branch, whatever is asked for
+        const branchId = context.restrictedBranchId || searchParams.get('branchId') || undefined;
         const courseId = searchParams.get('courseId') || undefined;
         const batchId = searchParams.get('batchId') || undefined;
         const status = searchParams.get('status') || undefined;
@@ -65,6 +67,11 @@ export async function POST(req: NextRequest) {
         if (!enrollmentId) {
             return problem(context, req, 400, 'Validation Error', 'enrollmentId is required.');
         }
+        // The enrollment's student must be within the caller's branch / assigned batches
+        const [enrollment] = await query<{ student_id: string }>(
+            `SELECT student_id FROM academics.enrollments WHERE tenant_id = $1 AND enrollment_id::text = $2`, [context.tenantId, String(enrollmentId)]);
+        if (!enrollment) return problem(context, req, 404, 'Not Found', 'Enrollment not found.');
+        await requireStudentInScope(context, enrollment.student_id);
 
         if (action === 'approve') {
             const result = await approveCourseCompletion(context.tenantId, context.actorId, {
@@ -86,7 +93,10 @@ export async function POST(req: NextRequest) {
         } else {
             return problem(context, req, 400, 'Validation Error', 'Invalid action. Supported actions are "approve" and "return".');
         }
-    } catch (err: any) {
-        return problem(context, req, 400, 'Course Completion Error', err.message || 'Operation failed.');
+    } catch (err) {
+        // Scope refusals and other coded errors keep their status; business-rule messages stay 400 as before
+        const e = err as { code?: string; status?: number; message?: string };
+        if (e?.code || e?.status) return fail(err, context, req);
+        return problem(context, req, 400, 'Course Completion Error', e?.message || 'Operation failed.');
     }
 }

@@ -44,7 +44,27 @@ BEGIN
     IF v !~ '^\d{4}-\d{2}-\d{2}$' THEN
         RAISE EXCEPTION '% must be a date (YYYY-MM-DD).', p_key USING ERRCODE = '22023';
     END IF;
+    -- A real calendar date: 2026-13-45 or 2027-02-30 get a friendly 400, not a raw database error (QA S-004)
+    BEGIN
+        IF to_char(v::DATE, 'YYYY-MM-DD') <> v THEN
+            RAISE EXCEPTION '% is not a valid date.', p_key USING ERRCODE = '22023';
+        END IF;
+    EXCEPTION WHEN datetime_field_overflow OR invalid_datetime_format THEN
+        RAISE EXCEPTION '% is not a valid date.', p_key USING ERRCODE = '22023';
+    END;
     RETURN v::DATE;
+END;
+$$;
+
+-- Money amount of a payload field: NULL when missing, otherwise 0–99,999,999 with at most 2 decimals (QA S-010)
+CREATE OR REPLACE FUNCTION activities.money(p JSONB, p_key TEXT, p_label TEXT) RETURNS NUMERIC
+LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE v NUMERIC := activities.num(p, p_key);
+BEGIN
+    IF v IS NULL THEN RETURN NULL; END IF;
+    IF v < 0 OR v > 99999999 THEN RAISE EXCEPTION '% must be between 0 and 99,999,999.', p_label USING ERRCODE = '22023'; END IF;
+    IF v <> round(v, 2) THEN RAISE EXCEPTION '% can have at most 2 decimal places.', p_label USING ERRCODE = '22023'; END IF;
+    RETURN v;
 END;
 $$;
 
@@ -104,6 +124,13 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = tenant, public AS $$
     SELECT now() AT TIME ZONE COALESCE((SELECT NULLIF(timezone, '') FROM tenant.organizations WHERE tenant_id = p_tenant_id), 'Asia/Kolkata');
 $$;
 
+-- The academy's own "today" (its timezone, default Asia/Kolkata). Use this instead of CURRENT_DATE, which is the
+-- database server's UTC date and is a day behind in India between 00:00 and 05:30 (QA S-002).
+CREATE OR REPLACE FUNCTION activities.today(p_tenant_id UUID) RETURNS DATE
+LANGUAGE sql STABLE AS $$
+    SELECT activities.local_now(p_tenant_id)::date;
+$$;
+
 CREATE OR REPLACE FUNCTION activities.log(p_tenant_id UUID, p_actor_id UUID, p_action TEXT, p_entity TEXT, p_entity_id UUID, p_details JSONB)
 RETURNS VOID LANGUAGE sql SECURITY DEFINER SET search_path = audit, public AS $$
     INSERT INTO audit.compliance_logs (tenant_id, actor_id, action, entity_type, entity_id, correlation_id, details)
@@ -122,12 +149,12 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
                CASE
                    WHEN m.status = 'cancelled' THEN 'cancelled'
                    WHEN m.status = 'paused' THEN 'paused'
-                   WHEN m.end_date < CURRENT_DATE THEN 'expired'
-                   WHEN m.start_date > CURRENT_DATE THEN 'upcoming'
-                   WHEN m.end_date <= CURRENT_DATE + 7 THEN 'expiring'
+                   WHEN m.end_date < activities.today(p_tenant_id) THEN 'expired'
+                   WHEN m.start_date > activities.today(p_tenant_id) THEN 'upcoming'
+                   WHEN m.end_date <= activities.today(p_tenant_id) + 7 THEN 'expiring'
                    ELSE 'active'
                END AS state,
-               (m.end_date - CURRENT_DATE) AS days_left
+               (m.end_date - activities.today(p_tenant_id)) AS days_left
         FROM activities.memberships m
         JOIN academics.students s ON s.student_id = m.student_id
         WHERE m.tenant_id = p_tenant_id AND (p_branch_id IS NULL OR s.branch_id IS NULL OR s.branch_id = p_branch_id)
@@ -139,8 +166,8 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = activities, academics, publi
 DECLARE
     v_student UUID := activities.uid(p, 'studentId');
     v_plan TEXT := activities.txt(p, 'planName');
-    v_amount NUMERIC := COALESCE(activities.num(p, 'amount'), 0);
-    v_start DATE := COALESCE(activities.dt(p, 'startDate'), CURRENT_DATE);
+    v_amount NUMERIC := COALESCE(activities.money(p, 'amount', 'Amount'), 0);
+    v_start DATE := COALESCE(activities.dt(p, 'startDate'), activities.today(p_tenant_id));
     v_months NUMERIC := activities.num(p, 'durationMonths');
     v_end DATE := activities.dt(p, 'endDate');
     v_name TEXT;
@@ -150,8 +177,8 @@ BEGIN
     v_name := activities.active_student(p_tenant_id, v_student);
     PERFORM activities.ensure(v_plan IS NOT NULL AND length(v_plan) BETWEEN 2 AND 120, 'Plan name must be 2–120 characters.');
     PERFORM activities.ensure(v_amount BETWEEN 0 AND 10000000, 'Amount must be between 0 and 1,00,00,000.');
-    PERFORM activities.ensure(v_start >= CURRENT_DATE - 365, 'Start date cannot be more than a year in the past.');
-    PERFORM activities.ensure(v_start <= CURRENT_DATE + 365, 'Start date cannot be more than a year ahead.');
+    PERFORM activities.ensure(v_start >= activities.today(p_tenant_id) - 365, 'Start date cannot be more than a year in the past.');
+    PERFORM activities.ensure(v_start <= activities.today(p_tenant_id) + 365, 'Start date cannot be more than a year ahead.');
     IF v_end IS NULL THEN
         PERFORM activities.ensure(v_months IS NOT NULL, 'Choose a duration or an end date.');
         PERFORM activities.ensure(v_months = trunc(v_months) AND v_months BETWEEN 1 AND 36, 'Duration must be 1–36 whole months.');
@@ -188,25 +215,25 @@ BEGIN
         PERFORM activities.ensure(p_months BETWEEN 1 AND 36, 'Renewal must be 1–36 months.');
         PERFORM activities.ensure(m.status <> 'paused', 'Resume this membership before renewing it.');
         -- An expired membership restarts today; a running one is extended from its end date
-        IF m.end_date < CURRENT_DATE THEN
-            m.start_date := CURRENT_DATE;
-            m.end_date := (CURRENT_DATE + make_interval(months => p_months) - INTERVAL '1 day')::date;
+        IF m.end_date < activities.today(p_tenant_id) THEN
+            m.start_date := activities.today(p_tenant_id);
+            m.end_date := (activities.today(p_tenant_id) + make_interval(months => p_months) - INTERVAL '1 day')::date;
         ELSE
             m.end_date := (m.end_date + make_interval(months => p_months))::date;
         END IF;
-        PERFORM activities.ensure(m.end_date <= CURRENT_DATE + 365 * 3, 'A membership cannot run more than 3 years ahead.');
+        PERFORM activities.ensure(m.end_date <= activities.today(p_tenant_id) + 365 * 3, 'A membership cannot run more than 3 years ahead.');
         UPDATE activities.memberships SET start_date = m.start_date, end_date = m.end_date, updated_at = clock_timestamp()
         WHERE membership_id = m.membership_id;
     ELSIF p_action = 'pause' THEN
         PERFORM activities.ensure(m.status = 'active', 'Only an active membership can be paused.');
-        PERFORM activities.ensure(m.end_date >= CURRENT_DATE, 'This membership has expired. Renew it instead.');
-        PERFORM activities.ensure(m.start_date <= CURRENT_DATE, 'This membership has not started yet.');
-        UPDATE activities.memberships SET status = 'paused', paused_on = CURRENT_DATE, updated_at = clock_timestamp()
+        PERFORM activities.ensure(m.end_date >= activities.today(p_tenant_id), 'This membership has expired. Renew it instead.');
+        PERFORM activities.ensure(m.start_date <= activities.today(p_tenant_id), 'This membership has not started yet.');
+        UPDATE activities.memberships SET status = 'paused', paused_on = activities.today(p_tenant_id), updated_at = clock_timestamp()
         WHERE membership_id = m.membership_id;
     ELSIF p_action = 'resume' THEN
         PERFORM activities.ensure(m.status = 'paused', 'This membership is not paused.');
         -- The paused days are added back to the end date
-        m.end_date := m.end_date + (CURRENT_DATE - m.paused_on);
+        m.end_date := m.end_date + (activities.today(p_tenant_id) - m.paused_on);
         UPDATE activities.memberships SET status = 'active', paused_on = NULL, end_date = m.end_date, updated_at = clock_timestamp()
         WHERE membership_id = m.membership_id;
     ELSIF p_action = 'cancel' THEN
@@ -259,8 +286,22 @@ BEGIN
     PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'discipline'), '')) <= 80, 'Sport must be at most 80 characters.');
     PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'ageGroup'), '')) <= 40, 'Age group must be at most 40 characters.');
     PERFORM activities.check_branch(p_tenant_id, v_branch);
+    -- On update, fields left out of the payload keep their saved values (QA S-005)
+    IF v_id IS NOT NULL THEN
+        SELECT CASE WHEN p ? 'branchId' THEN v_branch ELSE t.branch_id END,
+               CASE WHEN p ? 'coachUserId' THEN v_coach ELSE t.coach_user_id END
+          INTO v_branch, v_coach
+          FROM activities.teams t WHERE t.tenant_id = p_tenant_id AND t.team_id = v_id;
+    END IF;
+    -- A coach is an active Instructor (or the academy admin) of the team's branch or of all branches (QA S-009)
     IF v_coach IS NOT NULL AND NOT EXISTS (SELECT 1 FROM tenant.memberships WHERE tenant_id = p_tenant_id AND user_id = v_coach AND is_active AND role <> 'Guardian') THEN
         RAISE EXCEPTION 'Coach not found in this academy.' USING ERRCODE = 'P0002';
+    END IF;
+    IF v_coach IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM tenant.memberships WHERE tenant_id = p_tenant_id AND user_id = v_coach AND is_active
+          AND role IN ('Instructor', 'TenantAdmin')
+          AND (role = 'TenantAdmin' OR branch_id IS NULL OR v_branch IS NULL OR branch_id = v_branch)) THEN
+        RAISE EXCEPTION 'Choose a coach (Instructor) of this team''s branch.' USING ERRCODE = '22023';
     END IF;
     IF EXISTS (SELECT 1 FROM activities.teams WHERE tenant_id = p_tenant_id AND lower(name) = lower(v_name) AND team_id IS DISTINCT FROM v_id) THEN
         RAISE EXCEPTION 'A team named "%" already exists.', v_name USING ERRCODE = '23505';
@@ -272,8 +313,10 @@ BEGIN
         RETURNING team_id INTO v_id;
         PERFORM activities.log(p_tenant_id, p_actor_id, 'team.created', 'team', v_id, jsonb_build_object('name', v_name));
     ELSE
-        UPDATE activities.teams SET name = v_name, branch_id = v_branch, discipline = activities.txt(p, 'discipline'),
-               age_group = activities.txt(p, 'ageGroup'), coach_user_id = v_coach
+        UPDATE activities.teams SET name = v_name, branch_id = v_branch,
+               discipline = CASE WHEN p ? 'discipline' THEN activities.txt(p, 'discipline') ELSE discipline END,
+               age_group = CASE WHEN p ? 'ageGroup' THEN activities.txt(p, 'ageGroup') ELSE age_group END,
+               coach_user_id = v_coach
         WHERE tenant_id = p_tenant_id AND team_id = v_id;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'Team not found.' USING ERRCODE = 'P0002';
@@ -304,7 +347,7 @@ BEGIN
         (SELECT COUNT(DISTINCT e ->> 'studentId') FROM jsonb_array_elements(p_members) e) = jsonb_array_length(p_members),
         'A member is listed twice.');
     PERFORM activities.ensure(
-        (SELECT COUNT(DISTINCT e ->> 'jerseyNumber') FROM jsonb_array_elements(p_members) e WHERE activities.txt(e, 'jerseyNumber') IS NOT NULL)
+        (SELECT COUNT(DISTINCT activities.num(e, 'jerseyNumber')) FROM jsonb_array_elements(p_members) e WHERE activities.txt(e, 'jerseyNumber') IS NOT NULL)
         = (SELECT COUNT(*) FROM jsonb_array_elements(p_members) e WHERE activities.txt(e, 'jerseyNumber') IS NOT NULL),
         'Two members cannot share a jersey number.');
 
@@ -373,7 +416,7 @@ DECLARE
     v_end DATE := activities.dt(p, 'endDate');
     v_deadline DATE := activities.dt(p, 'registrationDeadline');
     v_capacity NUMERIC := activities.num(p, 'capacity');
-    v_fee NUMERIC := COALESCE(activities.num(p, 'entryFee'), 0);
+    v_fee NUMERIC := COALESCE(activities.money(p, 'entryFee', 'Entry fee'), 0);
     v_team UUID := activities.uid(p, 'teamId');
     v_opponent TEXT := activities.txt(p, 'opponent');
     v_home TEXT := activities.txt(p, 'homeAway');
@@ -392,14 +435,18 @@ BEGIN
     PERFORM activities.ensure(v_kind IN ('match', 'tournament', 'performance', 'recital', 'exhibition', 'grading'), 'Unknown event type.');
     PERFORM activities.ensure(v_title IS NOT NULL AND length(v_title) BETWEEN 3 AND 160, 'Title must be 3–160 characters.');
     PERFORM activities.ensure(v_date IS NOT NULL, 'Event date is required.');
-    PERFORM activities.ensure(v_date >= CURRENT_DATE OR (v_id IS NOT NULL AND v_date = v_old.event_date), 'Event date cannot be in the past.');
-    PERFORM activities.ensure(v_date <= CURRENT_DATE + 730, 'Event date cannot be more than 2 years ahead.');
+    PERFORM activities.ensure(v_date >= activities.today(p_tenant_id) OR (v_id IS NOT NULL AND v_date = v_old.event_date), 'Event date cannot be in the past.');
+    PERFORM activities.ensure(v_date <= activities.today(p_tenant_id) + 730, 'Event date cannot be more than 2 years ahead.');
     PERFORM activities.ensure(v_end IS NULL OR v_end >= v_date, 'End date must be on or after the event date.');
     PERFORM activities.ensure(v_end IS NULL OR v_end <= v_date + 60, 'An event cannot last more than 60 days.');
     PERFORM activities.ensure(v_deadline IS NULL OR v_deadline <= v_date, 'Registration must close on or before the event date.');
     PERFORM activities.ensure(v_capacity IS NULL OR (v_capacity = trunc(v_capacity) AND v_capacity BETWEEN 1 AND 10000), 'Capacity must be 1–10,000.');
     PERFORM activities.ensure(v_fee BETWEEN 0 AND 1000000, 'Entry fee must be between 0 and 10,00,000.');
     PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'venue'), '')) <= 160, 'Venue must be at most 160 characters.');
+    PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'discipline'), '')) <= 80, 'Sport must be at most 80 characters.');
+    PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'notes'), '')) <= 2000, 'Notes must be at most 2,000 characters.');
+    -- On create, registration cannot already be closed (QA S-011)
+    PERFORM activities.ensure(v_id IS NOT NULL OR v_deadline IS NULL OR v_deadline >= activities.today(p_tenant_id), 'Entries close date cannot be in the past.');
     PERFORM activities.ensure(v_home IS NULL OR v_home IN ('home', 'away', 'neutral'), 'Home/away must be home, away or neutral.');
     PERFORM activities.check_branch(p_tenant_id, v_branch);
 
@@ -409,6 +456,21 @@ BEGIN
     END IF;
     IF v_team IS NOT NULL AND NOT EXISTS (SELECT 1 FROM activities.teams WHERE tenant_id = p_tenant_id AND team_id = v_team) THEN
         RAISE EXCEPTION 'Team not found.' USING ERRCODE = 'P0002';
+    END IF;
+    IF v_team IS NOT NULL THEN
+        -- A match belongs to its team's branch; a branch team cannot play under another branch (QA S-014)
+        IF v_branch IS NULL THEN
+            SELECT branch_id INTO v_branch FROM activities.teams WHERE team_id = v_team;
+        ELSIF EXISTS (SELECT 1 FROM activities.teams WHERE team_id = v_team AND branch_id IS NOT NULL AND branch_id <> v_branch) THEN
+            RAISE EXCEPTION 'This team belongs to another branch.' USING ERRCODE = '22023';
+        END IF;
+        -- One fixture per team per day and kick-off time (QA S-007)
+        IF EXISTS (SELECT 1 FROM activities.events x WHERE x.tenant_id = p_tenant_id AND x.team_id = v_team AND x.status = 'scheduled'
+                     AND x.event_id IS DISTINCT FROM v_id AND x.event_date = v_date
+                     AND x.start_time IS NOT NULL AND x.start_time = activities.tm(p, 'startTime')) THEN
+            -- Only the same kick-off clashes; fixtures without a time never block others (QA S-029)
+            RAISE EXCEPTION 'This team already has a fixture on % at %.', to_char(v_date, 'DD Mon YYYY'), to_char(activities.tm(p, 'startTime'), 'HH24:MI') USING ERRCODE = '23505';
+        END IF;
     END IF;
 
     IF v_id IS NULL THEN
@@ -451,7 +513,7 @@ BEGIN
         (SELECT COUNT(DISTINCT x ->> 'studentId') FROM jsonb_array_elements(p_list) x) = jsonb_array_length(p_list),
         'A participant is listed twice.');
     -- After registration closes, people already entered may stay but no one new can join
-    IF e.registration_deadline IS NOT NULL AND CURRENT_DATE > e.registration_deadline THEN
+    IF e.registration_deadline IS NOT NULL AND activities.today(p_tenant_id) > e.registration_deadline THEN
         PERFORM activities.ensure(NOT EXISTS (
             SELECT 1 FROM jsonb_array_elements(p_list) x
             WHERE NOT EXISTS (SELECT 1 FROM activities.event_participants ep WHERE ep.event_id = p_event_id AND ep.student_id::text = x ->> 'studentId')
@@ -488,11 +550,14 @@ BEGIN
         RAISE EXCEPTION 'Event not found.' USING ERRCODE = 'P0002';
     END IF;
     PERFORM activities.ensure(e.status = 'scheduled', 'This event is already ' || e.status || '.');
-    PERFORM activities.ensure(e.event_date <= CURRENT_DATE, 'Results can be recorded once the event has taken place.');
+    PERFORM activities.ensure(e.event_date <= activities.today(p_tenant_id), 'Results can be recorded once the event has taken place.');
 
     IF e.kind = 'match' THEN
         PERFORM activities.ensure(v_ours IS NOT NULL AND v_theirs IS NOT NULL, 'Enter both scores.');
         PERFORM activities.ensure(length(v_ours) <= 40 AND length(v_theirs) <= 40, 'Scores must be at most 40 characters.');
+        -- Plain scores ("3") or cricket style ("182/6", "182/6 (19.4)"); no negatives or markup (QA S-008)
+        PERFORM activities.ensure(v_ours ~ '^\d{1,4}(/\d{1,2})?( \(\d{1,3}(\.\d)?\))?$' AND v_theirs ~ '^\d{1,4}(/\d{1,2})?( \(\d{1,3}(\.\d)?\))?$',
+            'Scores must be numbers, or cricket style like 182/6 or 182/6 (19.4).');
         IF v_ours ~ '^\d+$' AND v_theirs ~ '^\d+$' THEN
             v_result := CASE WHEN v_ours::int > v_theirs::int THEN 'won' WHEN v_ours::int < v_theirs::int THEN 'lost' ELSE 'draw' END;
         END IF;
@@ -554,7 +619,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, tenant, publi
                          FROM activities.facility_bookings k
                          WHERE k.facility_id = f.facility_id AND k.booking_date = p_date), '[]'::jsonb) AS bookings,
                (SELECT COUNT(*) FROM activities.facility_bookings k
-                WHERE k.facility_id = f.facility_id AND k.status = 'booked' AND k.booking_date >= CURRENT_DATE) AS upcoming_bookings
+                WHERE k.facility_id = f.facility_id AND k.status = 'booked' AND k.booking_date >= activities.today(p_tenant_id)) AS upcoming_bookings
         FROM activities.facilities f
         LEFT JOIN tenant.branches b ON b.branch_id = f.branch_id
         WHERE f.tenant_id = p_tenant_id AND (p_branch_id IS NULL OR f.branch_id IS NULL OR f.branch_id = p_branch_id)
@@ -568,7 +633,7 @@ DECLARE
     v_name TEXT := activities.txt(p, 'name');
     v_type TEXT := activities.txt(p, 'facilityType');
     v_capacity NUMERIC := COALESCE(activities.num(p, 'capacity'), 1);
-    v_rate NUMERIC := COALESCE(activities.num(p, 'hourlyRate'), 0);
+    v_rate NUMERIC := COALESCE(activities.money(p, 'hourlyRate', 'Hourly rate'), 0);
     v_open TIME := COALESCE(activities.tm(p, 'openTime'), '06:00');
     v_close TIME := COALESCE(activities.tm(p, 'closeTime'), '22:00');
     v_branch UUID := activities.uid(p, 'branchId');
@@ -595,7 +660,7 @@ BEGIN
         END IF;
         -- Future bookings must still fit the new hours, and a facility with future bookings stays open
         PERFORM activities.ensure(NOT EXISTS (
-            SELECT 1 FROM activities.facility_bookings WHERE facility_id = v_id AND status = 'booked' AND booking_date >= CURRENT_DATE
+            SELECT 1 FROM activities.facility_bookings WHERE facility_id = v_id AND status = 'booked' AND booking_date >= activities.today(p_tenant_id)
               AND (NOT v_active OR start_time < v_open OR end_time > v_close)),
             'Upcoming bookings fall outside these hours or would be left without a facility. Cancel them first.');
         UPDATE activities.facilities SET name = v_name, facility_type = v_type, capacity = v_capacity::int, hourly_rate = v_rate,
@@ -650,6 +715,12 @@ BEGIN
         SELECT COALESCE(v_for, name) INTO v_for FROM academics.batches WHERE tenant_id = p_tenant_id AND batch_id = v_batch;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'Batch not found in this academy.' USING ERRCODE = 'P0002';
+        END IF;
+        IF f.branch_id IS NOT NULL AND EXISTS (SELECT 1 FROM academics.batches WHERE batch_id = v_batch AND branch_id IS NOT NULL AND branch_id <> f.branch_id) THEN
+            RAISE EXCEPTION '% is in another branch than this training session.', f.name USING ERRCODE = '22023';
+        END IF;
+        IF (SELECT COUNT(*) FROM academics.enrollments WHERE batch_id = v_batch AND status IN ('enrolled', 'confirmed', 'active', 'approved')) > f.capacity THEN
+            RAISE EXCEPTION '% holds % people; this training session has more.', f.name, f.capacity USING ERRCODE = '22023';
         END IF;
     END IF;
     PERFORM activities.ensure(v_for IS NOT NULL AND length(v_for) BETWEEN 2 AND 120, 'Say who the booking is for (2–120 characters).');
@@ -717,7 +788,7 @@ DECLARE
     v_kind TEXT := activities.txt(p, 'kind');
     v_student UUID := activities.uid(p, 'studentId');
     v_title TEXT := activities.txt(p, 'title');
-    v_on DATE := COALESCE(activities.dt(p, 'assessedOn'), CURRENT_DATE);
+    v_on DATE := COALESCE(activities.dt(p, 'assessedOn'), activities.today(p_tenant_id));
     v_result TEXT := COALESCE(activities.txt(p, 'result'), 'pending');
     v_scores JSONB := COALESCE(p -> 'scores', '[]'::jsonb);
     v_clean JSONB := '[]'::jsonb;
@@ -736,8 +807,8 @@ BEGIN
     PERFORM activities.ensure(v_student IS NOT NULL, 'Choose a student.');
     PERFORM activities.active_student(p_tenant_id, v_student);
     PERFORM activities.ensure(v_title IS NOT NULL AND length(v_title) BETWEEN 2 AND 160, 'Title must be 2–160 characters.');
-    PERFORM activities.ensure(v_on <= CURRENT_DATE, 'Assessment date cannot be in the future.');
-    PERFORM activities.ensure(v_on >= CURRENT_DATE - 730, 'Assessment date cannot be more than 2 years ago.');
+    PERFORM activities.ensure(v_on <= activities.today(p_tenant_id), 'Assessment date cannot be in the future.');
+    PERFORM activities.ensure(v_on >= activities.today(p_tenant_id) - 730, 'Assessment date cannot be more than 2 years ago.');
     PERFORM activities.ensure(v_result IN ('pending', 'pass', 'fail', 'reviewed'), 'Result must be pending, pass, fail or reviewed.');
     PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'currentLevel'), '')) <= 60 AND length(COALESCE(activities.txt(p, 'targetLevel'), '')) <= 60,
         'Levels must be at most 60 characters.');
@@ -801,7 +872,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
                COALESCE((SELECT jsonb_agg(jsonb_build_object(
                             'issue_id', x.issue_id, 'student_id', x.student_id, 'student_name', s.first_name || ' ' || s.last_name,
                             'enrollment_number', s.enrollment_number, 'quantity', x.quantity, 'issued_on', x.issued_on,
-                            'due_on', x.due_on, 'is_overdue', x.due_on IS NOT NULL AND x.due_on < CURRENT_DATE)
+                            'due_on', x.due_on, 'is_overdue', x.due_on IS NOT NULL AND x.due_on < activities.today(p_tenant_id))
                           ORDER BY x.issued_on)
                          FROM activities.inventory_issues x JOIN academics.students s ON s.student_id = x.student_id
                          WHERE x.item_id = i.item_id AND x.status = 'issued'), '[]'::jsonb) AS issues
@@ -820,7 +891,7 @@ DECLARE
     v_name TEXT := activities.txt(p, 'name');
     v_size TEXT := activities.txt(p, 'sizeSpec');
     v_total NUMERIC := activities.num(p, 'totalQuantity');
-    v_cost NUMERIC := COALESCE(activities.num(p, 'unitCost'), 0);
+    v_cost NUMERIC := COALESCE(activities.money(p, 'unitCost', 'Unit cost'), 0);
     v_condition TEXT := COALESCE(activities.txt(p, 'condition'), 'good');
     v_branch UUID := activities.uid(p, 'branchId');
     v_issued INT;
@@ -884,8 +955,8 @@ BEGIN
     PERFORM activities.ensure(i.condition <> 'damaged', i.name || ' is marked damaged and cannot be issued.');
     SELECT i.total_quantity - COALESCE(SUM(quantity), 0) INTO v_available FROM activities.inventory_issues WHERE item_id = v_item AND status = 'issued';
     PERFORM activities.ensure(v_qty <= v_available, format('Only %s %s available.', v_available, i.name));
-    PERFORM activities.ensure(v_due IS NULL OR v_due >= CURRENT_DATE, 'Return date cannot be in the past.');
-    PERFORM activities.ensure(v_due IS NULL OR v_due <= CURRENT_DATE + 730, 'Return date cannot be more than 2 years ahead.');
+    PERFORM activities.ensure(v_due IS NULL OR v_due >= activities.today(p_tenant_id), 'Return date cannot be in the past.');
+    PERFORM activities.ensure(v_due IS NULL OR v_due <= activities.today(p_tenant_id) + 730, 'Return date cannot be more than 2 years ahead.');
 
     INSERT INTO activities.inventory_issues (tenant_id, item_id, student_id, quantity, due_on, notes, created_by)
     VALUES (p_tenant_id, v_item, v_student, v_qty::int, v_due, activities.txt(p, 'notes'), p_actor_id)
@@ -906,7 +977,7 @@ BEGIN
         RAISE EXCEPTION 'Issued item not found.' USING ERRCODE = 'P0002';
     END IF;
     PERFORM activities.ensure(x.status = 'issued', 'This item was already marked ' || x.status || '.');
-    UPDATE activities.inventory_issues SET status = p_status, returned_on = CURRENT_DATE WHERE issue_id = p_issue_id;
+    UPDATE activities.inventory_issues SET status = p_status, returned_on = activities.today(p_tenant_id) WHERE issue_id = p_issue_id;
     IF p_status = 'lost' THEN
         UPDATE activities.inventory_items SET total_quantity = total_quantity - x.quantity WHERE item_id = x.item_id;
     END IF;
@@ -978,8 +1049,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
     mem AS (
         SELECT m.*, s.name AS student_name,
                CASE WHEN m.status = 'cancelled' THEN 'cancelled' WHEN m.status = 'paused' THEN 'paused'
-                    WHEN m.end_date < CURRENT_DATE THEN 'expired' WHEN m.start_date > CURRENT_DATE THEN 'upcoming'
-                    WHEN m.end_date <= CURRENT_DATE + 7 THEN 'expiring' ELSE 'active' END AS state
+                    WHEN m.end_date < activities.today(p_tenant_id) THEN 'expired' WHEN m.start_date > activities.today(p_tenant_id) THEN 'upcoming'
+                    WHEN m.end_date <= activities.today(p_tenant_id) + 7 THEN 'expiring' ELSE 'active' END AS state
         FROM activities.memberships m JOIN stu s ON s.student_id = m.student_id
         WHERE m.tenant_id = p_tenant_id
     ),
@@ -1006,7 +1077,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
         WHERE a.tenant_id = p_tenant_id
     ),
     months AS (
-        SELECT (date_trunc('month', CURRENT_DATE) - make_interval(months => n))::date AS month_start FROM generate_series(5, 0, -1) n
+        SELECT (date_trunc('month', activities.today(p_tenant_id)) - make_interval(months => n))::date AS month_start FROM generate_series(5, 0, -1) n
     )
     SELECT jsonb_build_object(
         'memberships', jsonb_build_object(
@@ -1017,13 +1088,13 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
             'upcoming', (SELECT COUNT(*) FROM mem WHERE state = 'upcoming'),
             'cancelled', (SELECT COUNT(*) FROM mem WHERE state = 'cancelled'),
             'active_value', (SELECT COALESCE(SUM(amount), 0) FROM mem WHERE state IN ('active', 'expiring')),
-            'new_this_month', (SELECT COUNT(*) FROM mem WHERE created_at >= date_trunc('month', now())),
+            'new_this_month', (SELECT COUNT(*) FROM mem WHERE created_at >= date_trunc('month', activities.local_now(p_tenant_id))),
             'by_plan', COALESCE((SELECT jsonb_agg(jsonb_build_object('name', plan_name, 'value', n) ORDER BY n DESC)
                                  FROM (SELECT plan_name, COUNT(*) AS n FROM mem WHERE state IN ('active', 'expiring')
                                        GROUP BY plan_name ORDER BY n DESC LIMIT 6) p), '[]'::jsonb),
             'renewals_due', COALESCE((SELECT jsonb_agg(jsonb_build_object('membership_id', membership_id, 'student_name', student_name,
-                                          'plan_name', plan_name, 'end_date', end_date, 'days_left', end_date - CURRENT_DATE, 'state', state) ORDER BY end_date)
-                                      FROM (SELECT * FROM mem WHERE state IN ('expiring', 'expired') AND end_date >= CURRENT_DATE - 30
+                                          'plan_name', plan_name, 'end_date', end_date, 'days_left', end_date - activities.today(p_tenant_id), 'state', state) ORDER BY end_date)
+                                      FROM (SELECT * FROM mem WHERE state IN ('expiring', 'expired') AND end_date >= activities.today(p_tenant_id) - 30
                                             ORDER BY end_date LIMIT 8) r), '[]'::jsonb)
         ),
         'matches', (
@@ -1042,9 +1113,9 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
                                       'start_time', start_time, 'venue', venue, 'team_name', team_name, 'opponent', opponent,
                                       'participants', (SELECT COUNT(*) FROM activities.event_participants p WHERE p.event_id = u.event_id), 'capacity', capacity)
                                       ORDER BY event_date, start_time NULLS LAST)
-                                  FROM (SELECT * FROM ev WHERE status = 'scheduled' AND event_date >= CURRENT_DATE
-                                        ORDER BY event_date, start_time NULLS LAST LIMIT 8) u), '[]'::jsonb),
-            'results_due', (SELECT COUNT(*) FROM ev WHERE status = 'scheduled' AND event_date < CURRENT_DATE),
+                                  FROM (SELECT * FROM ev WHERE status = 'scheduled' AND event_date >= activities.today(p_tenant_id)
+                                        ORDER BY event_date, start_time NULLS LAST LIMIT 30) u), '[]'::jsonb),
+            'results_due', (SELECT COUNT(*) FROM ev WHERE status = 'scheduled' AND event_date < activities.today(p_tenant_id)),
             'by_kind', COALESCE((SELECT jsonb_object_agg(kind, jsonb_build_object('scheduled', s, 'completed', c, 'cancelled', x))
                                  FROM (SELECT kind, COUNT(*) FILTER (WHERE status = 'scheduled') s, COUNT(*) FILTER (WHERE status = 'completed') c,
                                               COUNT(*) FILTER (WHERE status = 'cancelled') x FROM ev GROUP BY kind) k), '{}'::jsonb),
@@ -1054,15 +1125,15 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
         ),
         'facilities', jsonb_build_object(
             'count', (SELECT COUNT(*) FROM fac WHERE is_active),
-            'bookings_today', (SELECT COUNT(*) FROM bk WHERE booking_date = CURRENT_DATE),
-            'bookings_next_7_days', (SELECT COUNT(*) FROM bk WHERE booking_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 6),
-            'bookings_this_month', (SELECT COUNT(*) FROM bk WHERE date_trunc('month', booking_date) = date_trunc('month', CURRENT_DATE)),
-            'hours_this_month', (SELECT COALESCE(ROUND(SUM(hours)::numeric, 1), 0) FROM bk WHERE date_trunc('month', booking_date) = date_trunc('month', CURRENT_DATE)),
-            'revenue_this_month', (SELECT COALESCE(SUM(amount), 0) FROM bk WHERE date_trunc('month', booking_date) = date_trunc('month', CURRENT_DATE)),
+            'bookings_today', (SELECT COUNT(*) FROM bk WHERE booking_date = activities.today(p_tenant_id)),
+            'bookings_next_7_days', (SELECT COUNT(*) FROM bk WHERE booking_date BETWEEN activities.today(p_tenant_id) AND activities.today(p_tenant_id) + 6),
+            'bookings_this_month', (SELECT COUNT(*) FROM bk WHERE date_trunc('month', booking_date) = date_trunc('month', activities.today(p_tenant_id))),
+            'hours_this_month', (SELECT COALESCE(ROUND(SUM(hours)::numeric, 1), 0) FROM bk WHERE date_trunc('month', booking_date) = date_trunc('month', activities.today(p_tenant_id))),
+            'revenue_this_month', (SELECT COALESCE(SUM(amount), 0) FROM bk WHERE date_trunc('month', booking_date) = date_trunc('month', activities.today(p_tenant_id))),
             'utilisation', COALESCE((SELECT jsonb_agg(jsonb_build_object('name', f.name, 'booked_hours', ROUND(COALESCE(u.h, 0)::numeric, 1),
                                          'open_hours', ROUND(EXTRACT(EPOCH FROM (f.close_time - f.open_time)) / 3600.0 * 30, 1),
                                          'rate', ROUND(COALESCE(u.h, 0) * 100.0 / NULLIF(EXTRACT(EPOCH FROM (f.close_time - f.open_time)) / 3600.0 * 30, 0))) ORDER BY u.h DESC NULLS LAST)
-                                     FROM fac f LEFT JOIN (SELECT facility_id, SUM(hours) h FROM bk WHERE booking_date BETWEEN CURRENT_DATE - 29 AND CURRENT_DATE GROUP BY facility_id) u
+                                     FROM fac f LEFT JOIN (SELECT facility_id, SUM(hours) h FROM bk WHERE booking_date BETWEEN activities.today(p_tenant_id) - 29 AND activities.today(p_tenant_id) GROUP BY facility_id) u
                                        ON u.facility_id = f.facility_id WHERE f.is_active), '[]'::jsonb),
             'trend', (SELECT jsonb_agg(jsonb_build_object('month', to_char(m.month_start, 'Mon'),
                                   'bookings', (SELECT COUNT(*) FROM bk WHERE date_trunc('month', booking_date) = m.month_start),
@@ -1077,20 +1148,20 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
             'stock_value', (SELECT COALESCE(SUM(total_quantity * unit_cost), 0) FROM inv),
             'damaged', (SELECT COUNT(*) FROM inv WHERE condition = 'damaged'),
             'overdue', (SELECT COUNT(*) FROM activities.inventory_issues x JOIN inv ON inv.item_id = x.item_id
-                        WHERE x.status = 'issued' AND x.due_on < CURRENT_DATE),
+                        WHERE x.status = 'issued' AND x.due_on < activities.today(p_tenant_id)),
             'out_of_stock', COALESCE((SELECT jsonb_agg(jsonb_build_object('name', name, 'size_spec', size_spec, 'kind', kind, 'total', total_quantity, 'issued', issued) ORDER BY name)
                                       FROM inv WHERE total_quantity - issued <= 0), '[]'::jsonb),
             'overdue_list', COALESCE((SELECT jsonb_agg(jsonb_build_object('item', inv.name, 'student_name', s.name, 'quantity', x.quantity, 'due_on', x.due_on,
-                                          'days_overdue', CURRENT_DATE - x.due_on) ORDER BY x.due_on)
+                                          'days_overdue', activities.today(p_tenant_id) - x.due_on) ORDER BY x.due_on)
                                       FROM activities.inventory_issues x JOIN inv ON inv.item_id = x.item_id
                                       JOIN academics.students st ON st.student_id = x.student_id
                                       CROSS JOIN LATERAL (SELECT st.first_name || ' ' || st.last_name AS name) s
-                                      WHERE x.status = 'issued' AND x.due_on < CURRENT_DATE), '[]'::jsonb)
+                                      WHERE x.status = 'issued' AND x.due_on < activities.today(p_tenant_id)), '[]'::jsonb)
         ),
         'assessments', jsonb_build_object(
             'total', (SELECT COUNT(*) FROM asm),
-            'last_30_days', (SELECT COUNT(*) FROM asm WHERE assessed_on >= CURRENT_DATE - 29),
-            'average_score', (SELECT ROUND(AVG(overall_score), 1) FROM asm WHERE overall_score IS NOT NULL AND assessed_on >= CURRENT_DATE - 89),
+            'last_30_days', (SELECT COUNT(*) FROM asm WHERE assessed_on >= activities.today(p_tenant_id) - 29),
+            'average_score', (SELECT ROUND(AVG(overall_score), 1) FROM asm WHERE overall_score IS NOT NULL AND assessed_on >= activities.today(p_tenant_id) - 89),
             'pass_rate', (SELECT CASE WHEN COUNT(*) FILTER (WHERE result IN ('pass', 'fail')) > 0
                                       THEN ROUND(COUNT(*) FILTER (WHERE result = 'pass') * 100.0 / COUNT(*) FILTER (WHERE result IN ('pass', 'fail'))) END FROM asm),
             'pending', (SELECT COUNT(*) FROM asm WHERE result = 'pending'),
@@ -1101,10 +1172,10 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
             'skills', COALESCE((SELECT jsonb_agg(jsonb_build_object('skill', skill, 'average', avg, 'count', n) ORDER BY avg DESC)
                                 FROM (SELECT sc ->> 'skill' AS skill, ROUND(AVG((sc ->> 'score')::numeric), 1) AS avg, COUNT(*) AS n
                                       FROM asm CROSS JOIN LATERAL jsonb_array_elements(asm.scores) sc
-                                      WHERE asm.assessed_on >= CURRENT_DATE - 89 GROUP BY sc ->> 'skill' ORDER BY n DESC LIMIT 8) k), '[]'::jsonb),
+                                      WHERE asm.assessed_on >= activities.today(p_tenant_id) - 89 GROUP BY sc ->> 'skill' ORDER BY n DESC LIMIT 8) k), '[]'::jsonb),
             'top_students', COALESCE((SELECT jsonb_agg(jsonb_build_object('student_name', student_name, 'average', avg, 'count', n) ORDER BY avg DESC)
                                       FROM (SELECT student_name, ROUND(AVG(overall_score), 1) AS avg, COUNT(*) AS n FROM asm
-                                            WHERE overall_score IS NOT NULL AND assessed_on >= CURRENT_DATE - 89
+                                            WHERE overall_score IS NOT NULL AND assessed_on >= activities.today(p_tenant_id) - 89
                                             GROUP BY student_id, student_name ORDER BY avg DESC LIMIT 5) t), '[]'::jsonb)
         )
     );

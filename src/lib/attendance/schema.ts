@@ -3,112 +3,21 @@ import { query } from '@/lib/db/db';
 let schemaPromise: Promise<void> | null = null;
 
 /**
- * Ensures attendance tables support all required statuses (present, absent, late, half_day, on_leave, excused),
- * optional subject-wise student attendance, and staff check-in/check-out times.
- * Runs once per server process (idempotent).
+ * Confirms the attendance schema from migration 034 is present (subject-wise student attendance, all statuses,
+ * staff check-in/check-out). The schema used to be created here at runtime; it now lives in
+ * database/migrations/034_runtime_schema_to_migration.sql. Checked once per server process.
  */
 export async function ensureAttendanceSchema(): Promise<void> {
     if (!schemaPromise) {
         schemaPromise = (async () => {
-            await query(`
-                ALTER TABLE academics.attendance_records
-                ADD COLUMN IF NOT EXISTS subject_id UUID,
-                ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp();
-            `);
-
-            // Replace old status CHECK constraint on academics.attendance_records so half_day & on_leave are allowed
-            await query(`
-                DO $$
-                DECLARE r RECORD;
-                BEGIN
-                    FOR r IN
-                        SELECT conname
-                        FROM pg_constraint
-                        WHERE conrelid = 'academics.attendance_records'::regclass
-                          AND contype = 'c'
-                          AND pg_get_constraintdef(oid) ILIKE '%status%'
-                    LOOP
-                        EXECUTE format('ALTER TABLE academics.attendance_records DROP CONSTRAINT IF EXISTS %I', r.conname);
-                    END LOOP;
-                END $$;
-            `);
-            await query(`
-                ALTER TABLE academics.attendance_records
-                ADD CONSTRAINT attendance_records_status_check
-                CHECK (status IN ('present', 'absent', 'late', 'half_day', 'on_leave', 'excused'));
-            `);
-
-            // Replace batch-only unique constraint with partial unique indexes so both batch-wide and subject-wise records work without duplicates
-            await query(`
-                DO $$
-                DECLARE r RECORD;
-                BEGIN
-                    FOR r IN
-                        SELECT conname
-                        FROM pg_constraint
-                        WHERE conrelid = 'academics.attendance_records'::regclass
-                          AND contype = 'u'
-                          AND pg_get_constraintdef(oid) ILIKE '%session_date%'
-                    LOOP
-                        EXECUTE format('ALTER TABLE academics.attendance_records DROP CONSTRAINT IF EXISTS %I', r.conname);
-                    END LOOP;
-                END $$;
-            `);
-            await query(`
-                CREATE UNIQUE INDEX IF NOT EXISTS uq_attendance_batch_date
-                ON academics.attendance_records (tenant_id, batch_id, student_id, session_date)
-                WHERE subject_id IS NULL;
-            `);
-            await query(`
-                CREATE UNIQUE INDEX IF NOT EXISTS uq_attendance_subject_date
-                ON academics.attendance_records (tenant_id, batch_id, subject_id, student_id, session_date)
-                WHERE subject_id IS NOT NULL;
-            `);
-
-            // Staff attendance table + check-in/check-out + half_day/on_leave
-            await query(`
-                CREATE TABLE IF NOT EXISTS tenant.staff_attendance_records (
-                    attendance_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                    tenant_id UUID NOT NULL,
-                    branch_id UUID,
-                    user_id UUID NOT NULL,
-                    session_date DATE NOT NULL,
-                    status VARCHAR(20) NOT NULL DEFAULT 'present',
-                    check_in_time TIME,
-                    check_out_time TIME,
-                    remarks TEXT,
-                    recorded_by_actor_id UUID NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-                    UNIQUE(tenant_id, user_id, session_date)
-                );
-            `);
-            await query(`
-                ALTER TABLE tenant.staff_attendance_records
-                ADD COLUMN IF NOT EXISTS check_in_time TIME,
-                ADD COLUMN IF NOT EXISTS check_out_time TIME,
-                ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp();
-            `);
-            await query(`
-                DO $$
-                DECLARE r RECORD;
-                BEGIN
-                    FOR r IN
-                        SELECT conname
-                        FROM pg_constraint
-                        WHERE conrelid = 'tenant.staff_attendance_records'::regclass
-                          AND contype = 'c'
-                          AND pg_get_constraintdef(oid) ILIKE '%status%'
-                    LOOP
-                        EXECUTE format('ALTER TABLE tenant.staff_attendance_records DROP CONSTRAINT IF EXISTS %I', r.conname);
-                    END LOOP;
-                END $$;
-            `);
-            await query(`
-                ALTER TABLE tenant.staff_attendance_records
-                ADD CONSTRAINT staff_attendance_status_check
-                CHECK (status IN ('present', 'absent', 'late', 'half_day', 'on_leave', 'excused'));
-            `);
+            const [row] = await query<{ ready: boolean }>(
+                `SELECT EXISTS (
+                     SELECT 1 FROM information_schema.columns
+                     WHERE table_schema = 'academics' AND table_name = 'attendance_records' AND column_name = 'subject_id'
+                 ) AND to_regclass('tenant.staff_attendance_records') IS NOT NULL AS ready`);
+            if (!row?.ready) {
+                throw new Error('The attendance schema is missing. Run "npm run db:migrate" in ClassSphere_api (migration 034).');
+            }
         })().catch(err => {
             schemaPromise = null;
             throw err;

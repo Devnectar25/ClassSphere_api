@@ -1,7 +1,19 @@
 import { query, callFn } from '@/lib/db/db';
 import { type RequestContext as AuthContext } from '@/lib/api/context';
 import { batchInScope, staffScope } from '@/lib/api/scope';
-import { ensureAttendanceSchema } from './schema';
+import { ensureAttendanceSchema } from '@/lib/attendance/schema';
+import { academyToday } from '@/lib/billing/course-period';
+import { notifyGuardians } from '@/lib/notifications/service';
+import { invalid, date as validDate } from '@/lib/api/validate';
+
+const forbidden = (message: string) => Object.assign(new Error(message), { code: '42501' });
+
+/** Every record must carry one of the known statuses; nothing is silently turned into "present". */
+function requireStatus(raw: string | null | undefined): AttendanceStatus {
+    const status = normalizeStatus(raw);
+    if (!status) invalid(`Unknown attendance status "${raw ?? ''}". Use one of: ${[...VALID_ATTENDANCE_STATUSES].join(', ')}.`);
+    return status;
+}
 
 export type AttendanceStatus = 'present' | 'absent' | 'late' | 'half_day' | 'on_leave' | 'excused';
 
@@ -914,19 +926,22 @@ export async function saveStudentAttendance(
     }
 ) {
     await ensureAttendanceSchema();
-    const today = new Date().toISOString().slice(0, 10);
+    validDate(params.sessionDate, 'Session date');
+    const today = await academyToday({ query }, context.tenantId);
     if (params.sessionDate > today) {
-        throw new Error(`Attendance cannot be recorded for a future session (${params.sessionDate})`);
+        invalid(`Attendance cannot be recorded for a future session (${params.sessionDate}).`);
     }
     if (!(await batchInScope(context, params.batchId))) {
-        throw new Error('This batch is not available to you.');
+        throw forbidden('This batch is not available to you.');
     }
+    const statuses = params.records.map(item => requireStatus(item.status));
 
     const subjectId = params.subjectId && params.subjectId !== 'all' ? params.subjectId : null;
     let savedCount = 0;
+    const newlyAbsent: string[] = [];
 
-    for (const item of params.records) {
-        const status = normalizeStatus(item.status) ?? 'present';
+    for (const [index, item] of params.records.entries()) {
+        const status = statuses[index];
         const enrolled = await query<{ enrollment_id: string }>(
             `SELECT e.enrollment_id
              FROM academics.enrollments e
@@ -940,7 +955,7 @@ export async function saveStudentAttendance(
             [context.tenantId, params.batchId, item.studentId, subjectId]
         );
         if (enrolled.length === 0) {
-            throw new Error(`Student ${item.studentId} is not enrolled in the selected batch/subject.`);
+            invalid(`Student ${item.studentId} is not enrolled in the selected batch/subject.`);
         }
 
         const existing = await query<{ attendance_id: string; status: string; remarks: string | null }>(
@@ -951,6 +966,8 @@ export async function saveStudentAttendance(
              LIMIT 1`,
             [context.tenantId, params.batchId, item.studentId, params.sessionDate, subjectId]
         );
+
+        if (status === 'absent' && (existing.length === 0 || existing[0].status !== 'absent')) newlyAbsent.push(item.studentId);
 
         if (existing.length > 0) {
             await query(
@@ -1010,6 +1027,18 @@ export async function saveStudentAttendance(
         ]
     );
 
+    // Parents hear about an absence the same day (once per child, date and subject)
+    for (const studentId of newlyAbsent) {
+        await notifyGuardians({
+            tenantId: context.tenantId, studentIds: [studentId], page: 'attendance',
+            module: 'attendance', eventType: 'attendance.absent.parent', priority: 'high',
+            title: 'Marked absent',
+            message: `Your child was marked absent on ${params.sessionDate}. If this is wrong, please contact the academy.`,
+            entityType: 'student', entityId: studentId, createdBy: context.actorId,
+            dedupeKey: `parent:absent:${studentId}:${params.sessionDate}:${subjectId ?? 'all'}`,
+        });
+    }
+
     return { success: true, markedCount: savedCount, sessionDate: params.sessionDate };
 }
 
@@ -1028,15 +1057,16 @@ export async function saveStaffAttendance(
     }
 ) {
     await ensureAttendanceSchema();
-    const today = new Date().toISOString().slice(0, 10);
+    validDate(params.sessionDate, 'Session date');
+    const today = await academyToday({ query }, context.tenantId);
     if (params.sessionDate > today) {
-        throw new Error(`Attendance cannot be recorded for a future date (${params.sessionDate})`);
+        invalid(`Attendance cannot be recorded for a future date (${params.sessionDate}).`);
     }
 
     let savedCount = 0;
     for (const r of params.records) {
         if (!r.userId || !r.status) continue;
-        const status = normalizeStatus(r.status) ?? 'present';
+        const status = requireStatus(r.status);
         const existing = await query<{ status: string; remarks: string | null }>(
             `SELECT status, remarks FROM tenant.staff_attendance_records WHERE tenant_id = $1 AND user_id = $2::uuid AND session_date = $3::date`,
             [context.tenantId, r.userId, params.sessionDate]

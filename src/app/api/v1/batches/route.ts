@@ -5,6 +5,51 @@ import { ok, fail, problem } from '@/lib/api/respond';
 import { batchInScope, staffScope } from '@/lib/api/scope';
 import { billingError as ruleError, writeAudit } from '@/lib/billing/credit-ledger';
 import { emitNotification } from '@/lib/notifications/service';
+import * as v from '@/lib/api/validate';
+import { assertInstructorFitsBatch, eligibleInstructors, setBatchInstructor } from '@/lib/academics/instructor-assignment';
+import { can } from '@/lib/auth';
+
+const MAX_CAPACITY = 1000;
+
+/** Weekly sessions as the stored functions expect them; times are checked here so bad input gets a clear 400. */
+function readSchedules(schedules: unknown[]) {
+    return schedules.map((raw, i) => {
+        const item = (raw ?? {}) as Record<string, unknown>;
+        const n = i + 1;
+        const weekday = v.num(item.weekday, `Session ${n} day`, { min: 1, max: 7, integer: true }) as number;
+        const startTime = v.time(item.startTime, `Session ${n} start time`);
+        const endTime = v.time(item.endTime, `Session ${n} end time`);
+        if (endTime <= startTime) v.invalid(`Session ${n} must end after it starts.`);
+        const sessionType = v.text(item.sessionType, `Session ${n} type`, { max: 50, optional: true });
+        return { ...item, weekday, startTime, endTime, sessionType };
+    });
+}
+
+/** A batch name is unique within its course and branch. */
+async function checkDuplicateName(tenantId: string, courseId: string, branchId: string | null, name: string, batchId: string | null) {
+    const [dup] = await query(
+        `SELECT 1 FROM academics.batches WHERE tenant_id = $1 AND course_id = $2 AND branch_id IS NOT DISTINCT FROM $3::uuid
+           AND LOWER(TRIM(name)) = LOWER($4) AND ($5::uuid IS NULL OR batch_id <> $5::uuid) LIMIT 1`,
+        [tenantId, courseId, branchId, name, batchId]);
+    if (dup) throw Object.assign(new Error(`A batch named "${name}" already exists for this course and branch.`), { code: '23505' });
+}
+
+/**
+ * Two open batches of a branch cannot use the same room / ground at overlapping weekly times (QA S-007).
+ */
+async function checkRoomClash(tenantId: string, branchId: string | null, room: unknown, schedules: Array<{ weekday: number; startTime: string; endTime: string }>, batchId: string | null) {
+    const name = typeof room === 'string' ? room.trim() : '';
+    if (!name || schedules.length === 0) return;
+    for (const s of schedules) {
+        const [clash] = await query<{ name: string }>(
+            `SELECT b.name FROM academics.batches b JOIN academics.batch_schedules bs ON bs.batch_id = b.batch_id
+             WHERE b.tenant_id = $1 AND b.branch_id IS NOT DISTINCT FROM $2::uuid AND lower(trim(b.room)) = lower($3)
+               AND b.status NOT IN ('completed', 'cancelled', 'inactive') AND ($4::uuid IS NULL OR b.batch_id <> $4::uuid)
+               AND bs.weekday = $5 AND bs.start_time < $7::time AND bs.end_time > $6::time LIMIT 1`,
+            [tenantId, branchId, name, batchId, s.weekday, s.startTime, s.endTime]);
+        if (clash) throw Object.assign(new Error(`${name} is already used by "${clash.name}" at that time.`), { code: '23505' });
+    }
+}
 
 /** A course of one branch has its batches in that branch; an academy-wide course may have them anywhere. */
 async function checkBranch(tenantId: string, courseId: string, branchId: string) {
@@ -16,22 +61,6 @@ async function checkBranch(tenantId: string, courseId: string, branchId: string)
     if (!branch) throw ruleError('invalid', 'Branch not found.');
 }
 
-/** A teacher assigned to a specific branch may only be assigned to batches in that branch. */
-async function checkInstructorBranch(tenantId: string, instructorUserId: string, branchId: string) {
-    const [staff] = await query<{ full_name: string | null; branch_id: string | null; branch_name: string | null }>(
-        `SELECT u.full_name, m.branch_id, b.name AS branch_name
-         FROM tenant.memberships m
-         JOIN identity_app.users u ON u.user_id = m.user_id
-         LEFT JOIN tenant.branches b ON b.branch_id = m.branch_id
-         WHERE m.tenant_id = $1 AND m.user_id = $2
-         LIMIT 1`,
-        [tenantId, instructorUserId]
-    );
-    if (staff?.branch_id && staff.branch_id !== branchId) {
-        throw ruleError('invalid', `${(staff.full_name || 'This teacher').trim()} is assigned to ${staff.branch_name || 'another branch'} and cannot be assigned to a batch in a different branch.`);
-    }
-}
-
 /**
  * Batches and Academic Scheduling API — branch-scoped
  */
@@ -39,11 +68,25 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
-        const branchParam = req.nextUrl.searchParams.get('branchId');
+        const params = req.nextUrl.searchParams;
+        // Instructors who may teach one batch (branch + eligible courses), for the "Assign Instructor" action
+        if (params.get('action') === 'eligible-instructors') {
+            if (!context.isPlatformAdmin && !can(context.actorRole, 'courses.write')) {
+                return problem(context, req, 403, 'Forbidden', 'Your role does not allow assigning instructors.');
+            }
+            const batchId = v.uuid(params.get('batchId'), 'Batch') as string;
+            if (!(await batchInScope(context, batchId))) return problem(context, req, 404, 'Not Found', 'Batch not found.');
+            return ok(context, await eligibleInstructors(context.tenantId, batchId));
+        }
+        const branchParam = params.get('branchId');
         const effectiveBranch = context.restrictedBranchId ?? (branchParam === 'all' ? null : (branchParam || context.branchId));
-        const batches = await callFn<Array<{ batchId: string }>>('academics.fn_batch_list', context.tenantId, effectiveBranch);
+        const batches = await callFn<Array<{ batchId: string; instructorUserId?: string | null }>>('academics.fn_batch_list', context.tenantId, effectiveBranch);
         const scope = await staffScope(context);
-        return ok(context, scope ? batches.filter(b => scope.batchIds.includes(b.batchId)) : batches);
+        const filter = params.get('instructor'); // assigned | unassigned
+        const visible = (scope ? batches.filter(b => scope.batchIds.includes(b.batchId)) : batches)
+            .map(b => ({ ...b, instructorStatus: b.instructorUserId ? 'assigned' : 'unassigned' }))
+            .filter(b => !filter || filter === 'all' || b.instructorStatus === filter);
+        return ok(context, visible);
     } catch (err) {
         return fail(err, context, req);
     }
@@ -58,6 +101,12 @@ export async function POST(req: NextRequest) {
         if (!name?.trim() || !courseId) {
             return problem(context, req, 400, 'Validation Error', 'Batch name and course are required.');
         }
+        const cleanName = v.requiredText(name, 'Batch name', { min: 2, max: 150 });
+        const cleanCapacity = v.num(capacity, 'Capacity', { min: 1, max: MAX_CAPACITY, integer: true, optional: true }) ?? 25;
+        const cleanStart = v.date(startDate, 'Start date', { optional: true });
+        const cleanEnd = v.date(endDate, 'End date', { optional: true });
+        if (cleanStart && cleanEnd && cleanEnd < cleanStart) v.invalid('End date cannot be before the start date.');
+        v.text(room, 'Classroom', { max: 100, optional: true });
         if (schedules !== undefined && !Array.isArray(schedules)) {
             return problem(context, req, 400, 'Validation Error', 'schedules must be an array.');
         }
@@ -68,21 +117,27 @@ export async function POST(req: NextRequest) {
         const [course] = await query<{ branch_id: string | null }>(`SELECT branch_id FROM academics.courses WHERE tenant_id = $1 AND course_id = $2`, [context.tenantId, courseId]);
         const effectiveBranchId = context.restrictedBranchId || branchId || course?.branch_id || context.branchId || null;
         if (effectiveBranchId) await checkBranch(context.tenantId, courseId, effectiveBranchId);
-        if (instructorUserId && effectiveBranchId) await checkInstructorBranch(context.tenantId, instructorUserId, effectiveBranchId);
+        // The instructor is optional: a batch without one is saved as "Unassigned" and can get one later
+        const instructorId = instructorUserId ? String(instructorUserId) : null;
+        if (instructorId) await assertInstructorFitsBatch({ query }, context.tenantId, instructorId, { name: cleanName, course_id: courseId, branch_id: effectiveBranchId });
+        await checkDuplicateName(context.tenantId, courseId, effectiveBranchId, cleanName, null);
+        await checkRoomClash(context.tenantId, effectiveBranchId, room, Array.isArray(schedules) ? readSchedules(schedules) : [], null);
         const result = await callFn<{ batchId?: string }>('academics.fn_batch_create',
             context.tenantId,
             name.trim(),
             courseId,
             effectiveBranchId,
-            instructorUserId || null,
+            null,
             room || null,
-            Number(capacity || 25),
+            cleanCapacity,
             status || 'active',
-            startDate || new Date().toISOString().split('T')[0],
-            endDate || null,
-            JSON.stringify(Array.isArray(schedules) ? schedules : []),
+            cleanStart || new Date().toISOString().split('T')[0],
+            cleanEnd,
+            JSON.stringify(Array.isArray(schedules) ? readSchedules(schedules) : []),
             context.actorId
         );
+        // Linked through the shared helper, so the instructor's access and the batch always agree
+        if (instructorId && result?.batchId) await setBatchInstructor(context.tenantId, result.batchId, instructorId, context.actorId);
         await emitNotification({
             tenantId: context.tenantId,
             branchId: effectiveBranchId,
@@ -111,7 +166,7 @@ export async function PUT(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const body = await req.json();
-        const { batchId, courseId, branchId, name, instructorUserId, room, capacity, status, startDate, endDate, schedules } = body;
+        const { batchId, branchId, name, instructorUserId, room, capacity, status, startDate, endDate, schedules } = body;
         if (!batchId || !name?.trim()) {
             return problem(context, req, 400, 'Validation Error', 'Batch ID and Batch name are required.');
         }
@@ -123,9 +178,20 @@ export async function PUT(req: NextRequest) {
             return problem(context, req, 403, 'Forbidden', 'This batch belongs to another branch.');
         }
 
-        const [current] = await query<{ branch_id: string | null; course_id: string }>(
-            `SELECT branch_id, course_id FROM academics.batches WHERE tenant_id = $1 AND batch_id = $2`, [context.tenantId, batchId]);
+        const [current] = await query<{ branch_id: string | null; course_id: string; capacity: number; start_date: string | null; end_date: string | null; status: string; instructor_user_id: string | null }>(
+            `SELECT branch_id, course_id, capacity, start_date::text, end_date::text, status, instructor_user_id FROM academics.batches WHERE tenant_id = $1 AND batch_id = $2`, [context.tenantId, batchId]);
         if (!current) return problem(context, req, 404, 'Not Found', 'Batch not found.');
+        // Fields left out of the request keep their saved values (a partial update must not reset capacity or wipe the timetable)
+        const courseId = body.courseId || current.course_id;
+        const cleanName = v.requiredText(name, 'Batch name', { min: 2, max: 150 });
+        const cleanCapacity = v.num(capacity, 'Capacity', { min: 1, max: MAX_CAPACITY, integer: true, optional: true }) ?? current.capacity;
+        const cleanStart = startDate === undefined ? current.start_date : v.date(startDate, 'Start date', { optional: true });
+        const cleanEnd = endDate === undefined ? current.end_date : v.date(endDate, 'End date', { optional: true });
+        if (cleanStart && cleanEnd && cleanEnd < cleanStart) v.invalid('End date cannot be before the start date.');
+        v.text(room, 'Classroom', { max: 100, optional: true });
+        const keptSchedules = Array.isArray(schedules) ? readSchedules(schedules) : await query(
+            `SELECT weekday, to_char(start_time, 'HH24:MI') AS "startTime", to_char(end_time, 'HH24:MI') AS "endTime", session_type AS "sessionType"
+             FROM academics.batch_schedules WHERE tenant_id = $1 AND batch_id = $2 ORDER BY weekday, start_time`, [context.tenantId, batchId]);
         const newBranchId = branchId ? String(branchId) : current.branch_id;
         const branchChanged = newBranchId !== current.branch_id;
         if (branchChanged && context.restrictedBranchId && newBranchId !== context.restrictedBranchId) {
@@ -133,22 +199,29 @@ export async function PUT(req: NextRequest) {
         }
         // An older batch may keep its branch until it or its course is changed
         if (newBranchId && (branchChanged || courseId !== current.course_id)) await checkBranch(context.tenantId, courseId, newBranchId);
-        if (instructorUserId && newBranchId) await checkInstructorBranch(context.tenantId, instructorUserId, newBranchId);
+        // Instructor left out = keep; empty = remove; otherwise it must fit the (possibly new) branch and course
+        const wantedInstructor = instructorUserId === undefined ? current.instructor_user_id : (instructorUserId ? String(instructorUserId) : null);
+        if (wantedInstructor) await assertInstructorFitsBatch({ query }, context.tenantId, wantedInstructor, { name: cleanName, course_id: courseId, branch_id: newBranchId });
+        await checkDuplicateName(context.tenantId, courseId, newBranchId, cleanName, batchId);
+        await checkRoomClash(context.tenantId, newBranchId, room === undefined ? null : room, keptSchedules as Array<{ weekday: number; startTime: string; endTime: string }>, batchId);
 
         const result = await callFn('academics.fn_batch_update',
             context.tenantId,
             batchId,
             name.trim(),
             courseId,
-            instructorUserId || null,
+            current.instructor_user_id,
             room || null,
-            capacity ? Number(capacity) : 30,
-            status || 'active',
-            startDate || null,
-            endDate || null,
-            JSON.stringify(Array.isArray(schedules) ? schedules : []),
+            cleanCapacity,
+            status || current.status || 'active',
+            cleanStart,
+            cleanEnd,
+            JSON.stringify(keptSchedules),
             context.actorId
         );
+        if (wantedInstructor !== current.instructor_user_id) {
+            await setBatchInstructor(context.tenantId, batchId, wantedInstructor, context.actorId);
+        }
         if (branchChanged) {
             await withTransaction(async tx => {
                 await tx.query(`UPDATE academics.batches SET branch_id = $3 WHERE tenant_id = $1 AND batch_id = $2`, [context.tenantId, batchId, newBranchId]);
@@ -175,6 +248,38 @@ export async function PUT(req: NextRequest) {
             createdBy: context.actorId,
         });
         return ok(context, result);
+    } catch (err) {
+        return fail(err, context, req);
+    }
+}
+
+/**
+ * Assign, reassign or remove the instructor of a batch (PATCH /batches { batchId, instructorUserId | null }).
+ * Independent of creating either side; validated for branch and course eligibility; keeps the instructor's access in step.
+ */
+export async function PATCH(req: NextRequest) {
+    const context = await authorize(req, 'courses.write');
+    if (context instanceof Response) return context;
+    try {
+        const body = await req.json();
+        const batchId = v.uuid(body.batchId, 'Batch') as string;
+        const instructorId = body.instructorUserId ? (v.uuid(body.instructorUserId, 'Instructor') as string) : null;
+        if (!(await batchInScope(context, batchId))) return problem(context, req, 404, 'Not Found', 'Batch not found.');
+        const result = await setBatchInstructor(context.tenantId, batchId, instructorId, context.actorId);
+        if (result.changed) {
+            await emitNotification({
+                tenantId: context.tenantId, branchId: result.batch.branch_id, courseId: result.batch.course_id, batchId,
+                instructorUserId: instructorId, module: 'batches',
+                eventType: instructorId ? 'batch.instructor_assigned' : 'batch.instructor_removed',
+                title: instructorId ? 'Instructor assigned' : 'Instructor removed',
+                message: instructorId
+                    ? `An instructor was assigned to "${result.batch.name}".`
+                    : `"${result.batch.name}" has no instructor now. Assign one from Batches.`,
+                priority: instructorId ? 'normal' : 'high', entityType: 'batch', entityId: batchId,
+                link: '/dashboard/batches', createdBy: context.actorId,
+            });
+        }
+        return ok(context, { batchId, instructorUserId: instructorId, previousInstructorId: result.previous, changed: result.changed });
     } catch (err) {
         return fail(err, context, req);
     }

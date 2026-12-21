@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { callFn } from '@/lib/db/db';
-import { resolveRequestContext } from '@/lib/api/context';
+import { timingSafeEqual } from 'node:crypto';
+import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 
 /**
@@ -14,11 +15,16 @@ export async function POST(req: NextRequest) {
     const correlated = { correlationId };
     const authHeader = req.headers.get('authorization') || '';
     const cronHeader = req.headers.get('x-cron-secret');
-    const configuredSecret = process.env.CRON_SECRET || process.env.VERCEL_CRON_SECRET || 'classsphere_cron_secret';
+    // No built-in fallback: without CRON_SECRET the all-academy mode is simply disabled
+    const configuredSecret = process.env.CRON_SECRET || process.env.VERCEL_CRON_SECRET || '';
+    const matches = (candidate: string | null) => {
+        if (!configuredSecret || configuredSecret.length < 16 || !candidate) return false;
+        const a = Buffer.from(candidate);
+        const b = Buffer.from(configuredSecret);
+        return a.length === b.length && timingSafeEqual(a, b);
+    };
 
-    const isCronAuthorized =
-        (cronHeader && cronHeader === configuredSecret) ||
-        (authHeader.startsWith('Bearer ') && authHeader.slice(7) === configuredSecret);
+    const isCronAuthorized = matches(cronHeader) || (authHeader.startsWith('Bearer ') && matches(authHeader.slice(7)));
 
     if (isCronAuthorized) {
         // Vercel Cron triggers recalculation across all active tenants
@@ -34,17 +40,9 @@ export async function POST(req: NextRequest) {
         }
     }
 
-    // Otherwise, require authenticated admin or finance user
-    const context = resolveRequestContext(req);
-    if (!context) {
-        return problem(
-            correlated,
-            req,
-            401,
-            'Unauthorized',
-            'Provide CRON_SECRET or an authenticated admin/finance token.'
-        );
-    }
+    // Otherwise, an academy admin or finance officer recalculates their own academy (full session and account checks)
+    const context = await authorize(req, 'billing.write');
+    if (context instanceof Response) return context;
 
     const allowedRoles = ['PlatformAdmin', 'TenantAdmin', 'Finance'];
     if (!context.isPlatformAdmin && !allowedRoles.includes(context.actorRole)) {
