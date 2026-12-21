@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { callFn, withTransaction } from '@/lib/db/db';
+import { callFn, query, withTransaction } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { batchInScope, staffScope } from '@/lib/api/scope';
@@ -36,7 +36,7 @@ export async function POST(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'End time must be after the start time.');
         }
         if (!(await batchInScope(context, batchId))) {
-            return problem(context, req, 403, 'Forbidden', 'This batch belongs to another branch.');
+            return problem(context, req, 403, 'Forbidden', 'This batch is not available to you: it is in another branch or not assigned to you.');
         }
         const result = await withTransaction(async tx => {
             const [{ result: created }] = await tx.query<{ result: { success: boolean; testId: string } }>(
@@ -68,7 +68,13 @@ export async function PUT(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'End time must be after the start time.');
         }
         if (!(await batchInScope(context, batchId))) {
-            return problem(context, req, 403, 'Forbidden', 'This batch belongs to another branch.');
+            return problem(context, req, 403, 'Forbidden', 'This batch is not available to you: it is in another branch or not assigned to you.');
+        }
+        // The test being edited must also belong to a batch the caller may work with (not only the new batch)
+        const [current] = await query<{ batch_id: string }>(
+            'SELECT batch_id FROM academics.tests WHERE test_id = $1 AND tenant_id = $2', [testId, context.tenantId]);
+        if (current && !(await batchInScope(context, current.batch_id))) {
+            return problem(context, req, 403, 'Forbidden', 'This test belongs to a batch that is not available to you.');
         }
 
         await withTransaction(async tx => {
@@ -80,7 +86,7 @@ export async function PUT(req: NextRequest) {
                 throw Object.assign(new Error('Test not found.'), { status: 404 });
             }
             if (existing.status === 'published') {
-                throw Object.assign(new Error('Published tests cannot be edited.'), { status: 400 });
+                throw Object.assign(new Error('Published tests cannot be edited.'), { status: 409 });
             }
 
             await tx.query(

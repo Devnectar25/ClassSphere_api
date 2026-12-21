@@ -1,9 +1,15 @@
 import { NextRequest } from 'next/server';
 import { callFn, query } from '@/lib/db/db';
-import { DEFAULT_PARENT_PASSWORD, hashPassword } from '@/lib/auth';
+import { enableGuardianLogin } from '@/lib/guardian-login';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { studentIdsInScope } from '@/lib/api/scope';
+import { requireGuardianInScope, requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
+
+/** Branch-restricted users (and Staff limited to batches) may only link students they can reach (403 otherwise). */
+async function requireStudentsInScope(context: Parameters<typeof requireStudentInScope>[0], studentIds: unknown) {
+    if (!Array.isArray(studentIds)) return;
+    for (const id of studentIds) await requireStudentInScope(context, String(id));
+}
 import { emitNotification } from '@/lib/notifications/service';
 
 /**
@@ -90,11 +96,11 @@ export async function GET(req: NextRequest) {
             }>(
                 `SELECT p.payment_id, p.receipt_number,
                         s.first_name || ' ' || s.last_name AS student_name,
-                        p.amount::text, p.payment_method, p.status, p.paid_at::text
+                        p.amount::text, p.payment_method, p.status, p.created_at::text AS paid_at
                  FROM billing.payments p
                  JOIN academics.students s ON s.student_id = p.student_id
                  WHERE p.tenant_id = $1 AND p.student_id = ANY($2::uuid[])
-                 ORDER BY p.paid_at DESC`,
+                 ORDER BY p.created_at DESC`,
                 [context.tenantId, stuIds]
             );
             return ok(context, {
@@ -139,6 +145,7 @@ export async function POST(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const { firstName, lastName, relationship, phone, email, studentIds, createLogin } = await req.json();
+        await requireStudentsInScope(context, studentIds);
         if (!firstName || !lastName || !phone || !email || !Array.isArray(studentIds) || studentIds.length === 0) {
             return problem(context, req, 400, 'Validation Error', 'Name, phone, email and at least one linked student are required.');
         }
@@ -159,10 +166,8 @@ export async function POST(req: NextRequest) {
         });
         if (!createLogin) return ok(context, created, 201);
 
-        const password = DEFAULT_PARENT_PASSWORD;
-        const login = await callFn<{ email: string }>('academics.fn_guardian_portal_enable',
-            context.tenantId, created.guardianId, hashPassword(password), context.actorId);
-        return ok(context, { ...created, credentials: { email: login.email, password } }, 201);
+        const credentials = await enableGuardianLogin(context.tenantId, created.guardianId, context.actorId);
+        return ok(context, { ...created, credentials }, 201);
     } catch (err) {
         return fail(err, context, req);
     }
@@ -176,6 +181,8 @@ export async function PUT(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const { guardianId, firstName, lastName, relationship, phone, email, isPrimary, studentIds } = await req.json();
+        if (guardianId) await requireGuardianInScope(context, String(guardianId));
+        await requireStudentsInScope(context, studentIds);
         if (!guardianId || !firstName?.trim() || !lastName?.trim() || !phone?.trim() || !email?.trim()) {
             return problem(context, req, 400, 'Validation Error', 'Guardian ID, first name, last name, phone, and email are required.');
         }

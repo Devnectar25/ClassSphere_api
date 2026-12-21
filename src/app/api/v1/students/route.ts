@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { callFn, query, withTransaction } from '@/lib/db/db';
-import { DEFAULT_PARENT_PASSWORD, hashPassword } from '@/lib/auth';
+import { hashPassword } from '@/lib/auth';
+import { enableGuardianLogin } from '@/lib/guardian-login';
 import { authorize } from '@/lib/api/context';
 import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
@@ -14,6 +15,7 @@ import { parseFeePlanInput } from '@/lib/billing/fee-plans';
 import { executeCourseTransfer, listTransfers, type TransferResult, type TransferSummary } from '@/lib/billing/course-transfer';
 import { ensureStudentIdCard, syncIdCardOnStudentChange } from '@/lib/academics/id-cards';
 import { emitNotification } from '@/lib/notifications/service';
+import * as v from '@/lib/api/validate';
 import { generateReceiptNumber } from '@/lib/billing/fee-installments';
 import { calculateStudentCourseProgress } from '@/lib/academics/course-completion';
 import {
@@ -58,21 +60,7 @@ function matchesInstallments(filter: string, summary: InstallmentSummary | undef
     return remaining === Number(filter);
 }
 
-let welcomeKitColumnsEnsured = false;
-async function ensureWelcomeKitColumns() {
-    if (welcomeKitColumnsEnsured) return;
-    await query(`
-        ALTER TABLE academics.students
-            ADD COLUMN IF NOT EXISTS welcome_kit_selected BOOLEAN NOT NULL DEFAULT FALSE,
-            ADD COLUMN IF NOT EXISTS welcome_kit_template_id VARCHAR(120),
-            ADD COLUMN IF NOT EXISTS welcome_kit_template_name VARCHAR(200),
-            ADD COLUMN IF NOT EXISTS welcome_kit_fee_mode VARCHAR(40),
-            ADD COLUMN IF NOT EXISTS welcome_kit_fee NUMERIC(12,2) NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS welcome_kit_fee_status VARCHAR(30) NOT NULL DEFAULT 'none',
-            ADD COLUMN IF NOT EXISTS welcome_kit_issue_status VARCHAR(30) NOT NULL DEFAULT 'not_applicable'
-    `);
-    welcomeKitColumnsEnsured = true;
-}
+// welcome_kit_* columns come from migration 034 (they were added at runtime before)
 
 export async function GET(req: NextRequest) {
     const context = await authorize(req, 'students.read');
@@ -353,7 +341,6 @@ export async function GET(req: NextRequest) {
                     });
                 }
             }
-            await ensureWelcomeKitColumns();
             const wkRows = await query<{
                 welcome_kit_selected: boolean;
                 welcome_kit_template_id: string | null;
@@ -1242,21 +1229,26 @@ export async function POST(req: NextRequest) {
                 return problem(context, req, 409, 'Conflict', `Student ID '${studentCode}' is already in use in your academy. Please choose a unique Student ID.`);
             }
         } else {
-            // Auto-generate next sequential STUD-XX
+            // Auto-generate the next ID with the academy type's prefix (ATHLETE-01 for sports, …), like the UI (QA S-023)
+            const [org] = await query<{ academy_type: string | null }>(`SELECT academy_type FROM tenant.organizations WHERE tenant_id = $1`, [context.tenantId]);
+            const type = (org?.academy_type ?? '').toLowerCase();
+            const idPrefix = type.includes('sport') ? 'ATHLETE' : type.includes('karate') || type.includes('martial') ? 'KARATE'
+                : type.includes('dance') ? 'DANCE' : type.includes('music') ? 'MUSIC' : type.includes('art') ? 'ART' : 'STUD';
+            const idPattern = `^${idPrefix}-([0-9]+)$`;
             const rows = await query<{ max_seq: number }>(
                 `SELECT COALESCE(MAX(
                     CASE 
-                        WHEN enrollment_number ~* '^STUD-([0-9]+)$' THEN
-                            SUBSTRING(enrollment_number FROM '^STUD-([0-9]+)$')::INT
+                        WHEN enrollment_number ~* $2 THEN
+                            SUBSTRING(enrollment_number FROM $2)::INT
                         ELSE 0
                     END
                 ), 0) + 1 AS max_seq
                 FROM academics.students
                 WHERE tenant_id = $1`,
-                [context.tenantId]
+                [context.tenantId, idPattern]
             );
             let nextSeq = rows[0]?.max_seq || 1;
-            let candidate = `STUD-${String(nextSeq).padStart(2, '0')}`;
+            let candidate = `${idPrefix}-${String(nextSeq).padStart(2, '0')}`;
             while (true) {
                 const dupCheck = await query<{ student_id: string }>(
                     `SELECT student_id FROM academics.students WHERE tenant_id = $1 AND enrollment_number = $2`,
@@ -1264,7 +1256,7 @@ export async function POST(req: NextRequest) {
                 );
                 if (dupCheck.length === 0) break;
                 nextSeq++;
-                candidate = `STUD-${String(nextSeq).padStart(2, '0')}`;
+                candidate = `${idPrefix}-${String(nextSeq).padStart(2, '0')}`;
             }
             studentCode = candidate;
         }
@@ -1280,6 +1272,46 @@ export async function POST(req: NextRequest) {
             const period = batchId ? await getBatchPeriod({ query }, context.tenantId, batchId)
                 : courseId ? await getCoursePeriod({ query }, context.tenantId, courseId) : null;
             if (period) assertInstallmentsWithinCourse(period, dates);
+        }
+
+        // The same child twice: same name and the same email or mobile (siblings may share contact details) (QA S-019)
+        {
+            const phoneDigits10 = (formattedPhone ?? '').replace(/\D/g, '').slice(-10);
+            const [dup] = await query<{ enrollment_number: string | null }>(
+                `SELECT enrollment_number FROM academics.students
+                 WHERE tenant_id = $1 AND lower(trim(first_name)) = lower($2) AND lower(trim(last_name)) = lower($3)
+                   AND (lower(email) = $4 OR ($5 <> '' AND right(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $5))
+                 LIMIT 1`,
+                [context.tenantId, firstName, lastName, email, phoneDigits10]);
+            if (dup) {
+                return problem(context, req, 409, 'Conflict', `${firstName} ${lastName} is already registered${dup.enrollment_number ? ` (${dup.enrollment_number})` : ''} with this email or mobile number.`);
+            }
+        }
+
+        // Date of birth: a real date, not in the future and not more than 120 years ago
+        const dob = v.date(dateOfBirth, 'Date of birth', { optional: true });
+        if (dob) {
+            const today = v.todayIn();
+            if (dob > today) return problem(context, req, 400, 'Validation Error', 'Date of birth cannot be in the future.');
+            if (Number(today.slice(0, 4)) - Number(dob.slice(0, 4)) > 120) {
+                return problem(context, req, 400, 'Validation Error', 'Enter a realistic date of birth.');
+            }
+        }
+
+        // The batch must belong to the chosen course and to the student's branch (same rule as action=add-course)
+        if (batchId) {
+            const [batch] = await query<{ name: string; course_id: string; branch_id: string | null }>(
+                `SELECT name, course_id, branch_id FROM academics.batches WHERE batch_id = $1 AND tenant_id = $2`,
+                [v.uuid(batchId, 'Batch'), context.tenantId]);
+            if (!batch) return problem(context, req, 404, 'Not Found', 'Selected batch does not exist.');
+            const chosenCourse = body.courseId || body.feeStructure?.courseId;
+            if (chosenCourse && chosenCourse !== batch.course_id) {
+                return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' belongs to a different course.`);
+            }
+            const studentBranch = context.branchId ?? branchId ?? null;
+            if (studentBranch && batch.branch_id && batch.branch_id !== studentBranch) {
+                return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' does not belong to the student's branch.`);
+            }
         }
 
         // Validate selected subjects (if enrolling in a course/batch) before creating student
@@ -1301,7 +1333,7 @@ export async function POST(req: NextRequest) {
 
         // Branch-scoped users always enroll into their own branch
         const result = await callFn<{ studentId: string; enrollmentNumber: string }>('academics.fn_student_create',
-            context.tenantId, firstName, lastName, email, formattedPhone, dateOfBirth || null, studentCode,
+            context.tenantId, firstName, lastName, email, formattedPhone, dob, studentCode,
             matriculationYear || null, academicStanding || null, batchId || null,
             context.branchId ?? branchId ?? null, context.actorId);
 
@@ -1366,8 +1398,6 @@ export async function POST(req: NextRequest) {
         const authoritativeFinalFee = Math.round((baseCourseFinalFee + authoritativeKitFee) * 100) / 100;
         let wkFeeStatus: string = !wkSelected ? 'none' : (authoritativeKitFee > 0 ? 'pending' : 'included');
         const wkIssueStatus: string = wkSelected ? 'pending' : 'not_applicable';
-
-        await ensureWelcomeKitColumns();
 
         if (result?.studentId && feeStructure && (authoritativeFinalFee > 0 || (Array.isArray(feeStructure.installments) && feeStructure.installments.length > 0 && Number(feeStructure.finalFee) > 0))) {
             let courseTitle = feeStructure.courseTitle || resolvedSubjects?.courseTitle || '';
@@ -1673,7 +1703,7 @@ export async function POST(req: NextRequest) {
             }
         }
 
-        let guardianCredentials: { name: string; email: string; password?: string } | null = null;
+        let guardianCredentials: { name: string; email: string; password: string | null; existingAccount: boolean } | null = null;
         if (result?.studentId && guardian) {
             if (guardian.mode === 'existing' && guardian.guardianId) {
                 await callFn('academics.fn_guardian_link_student', context.tenantId, guardian.guardianId, result.studentId, context.actorId);
@@ -1685,10 +1715,8 @@ export async function POST(req: NextRequest) {
                     context.tenantId, gFirstName, gLastName, guardian.relationship || 'Parent', formattedGuardianPhone || guardian.phone, gEmail, [result.studentId], context.actorId);
 
                 if (guardian.createLogin && createdGuardian?.guardianId) {
-                    const password = DEFAULT_PARENT_PASSWORD;
-                    const login = await callFn<{ email: string }>('academics.fn_guardian_portal_enable',
-                        context.tenantId, createdGuardian.guardianId, hashPassword(password), context.actorId);
-                    guardianCredentials = { name: `${gFirstName} ${gLastName}`, email: login.email, password };
+                    const login = await enableGuardianLogin(context.tenantId, createdGuardian.guardianId, context.actorId);
+                    guardianCredentials = { name: `${gFirstName} ${gLastName}`, ...login };
                 }
             }
         }
@@ -2107,7 +2135,6 @@ export async function PATCH(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
-        await ensureWelcomeKitColumns();
         const body = await req.json();
         const studentId = String(body.studentId ?? '').trim();
         if (!studentId) {

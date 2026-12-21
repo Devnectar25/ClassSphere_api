@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 import { query } from '@/lib/db/db';
+import { clientIp, hit, tooMany } from '@/lib/api/rate-limit';
 
 /**
  * Sign-up availability check: is this mobile number / email already linked to a sign-in?
@@ -14,6 +15,10 @@ export async function POST(req: NextRequest) {
         createProblemDetailsResponse(status, title, detail, correlationId, req.nextUrl.pathname);
 
     try {
+        // Sign-up needs this answer, so it cannot be hidden; limiting it stops bulk account discovery
+        const wait = hit(`availability:${clientIp(req)}`, 30, 15 * 60 * 1000);
+        if (wait) return tooMany(wait, correlationId, req.nextUrl.pathname);
+
         const body = await req.json();
         const phone = String(body.phone ?? '').trim();
         const email = String(body.email ?? '').trim().toLowerCase();

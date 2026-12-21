@@ -97,16 +97,21 @@ async function resolveEligibleRecipients(input: EmitNotificationInput): Promise<
 
     let batchInstructorId = input.instructorUserId ?? null;
     let batchCourseId = input.courseId ?? null;
-    if (input.batchId && (!batchInstructorId || !batchCourseId)) {
-        const [batch] = await query<{ instructor_user_id: string | null; course_id: string | null }>(
-            `SELECT instructor_user_id, course_id FROM academics.batches WHERE tenant_id = $1 AND batch_id = $2`,
+    // An event created in the consolidated view has no branch; a batch still pins it to the batch's branch, so
+    // branch-scoped staff of other branches are not told about it
+    let eventBranchId = input.branchId ?? null;
+    if (input.batchId) {
+        const [batch] = await query<{ instructor_user_id: string | null; course_id: string | null; branch_id: string | null }>(
+            `SELECT instructor_user_id, course_id, branch_id FROM academics.batches WHERE tenant_id = $1 AND batch_id = $2`,
             [input.tenantId, input.batchId]
         );
         if (batch) {
             batchInstructorId = batchInstructorId ?? batch.instructor_user_id;
             batchCourseId = batchCourseId ?? batch.course_id;
+            eventBranchId = eventBranchId ?? batch.branch_id;
         }
     }
+    input = { ...input, branchId: eventBranchId };
 
     const recipients = new Set<string>();
 
@@ -762,4 +767,93 @@ export async function markAllNotificationsRead(tenantId: string, userId: string)
         [tenantId, userId]
     );
     return { unreadCount: 0 };
+}
+
+// ───────────────────────────── Parent (guardian) portal notifications ─────────────────────────────
+// Staff notifications above never reach guardians. These helpers address parents explicitly, with links into
+// the parent portal (/portal?page=…), so both panels show the same event to the right people.
+
+export type PortalPage = 'overview' | 'attendance' | 'fees' | 'results' | 'notices' | 'achievements' | 'advisory' | 'activities';
+
+/** Portal sign-ins of the guardians (parents) of the given students. */
+export async function guardianUserIdsForStudents(tenantId: string, studentIds: string[]): Promise<string[]> {
+    const ids = [...new Set(studentIds.filter(Boolean).map(String))];
+    if (ids.length === 0) return [];
+    const rows = await query<{ user_id: string }>(
+        `SELECT DISTINCT g.user_id
+         FROM academics.student_guardian_links gl
+         JOIN academics.guardians g ON g.guardian_id = gl.guardian_id AND g.tenant_id = gl.tenant_id
+         WHERE gl.tenant_id = $1 AND gl.student_id::text = ANY($2::text[]) AND g.user_id IS NOT NULL`,
+        [tenantId, ids]);
+    return rows.map(r => r.user_id);
+}
+
+/** Guardians who can see a published notice in the portal: the same rule as reporting.fn_guardian_household. */
+export async function guardianUserIdsForNotice(tenantId: string, noticeId: string): Promise<string[]> {
+    const rows = await query<{ user_id: string }>(
+        `SELECT DISTINCT g.user_id
+         FROM engagement.notices n
+         JOIN academics.guardians g ON g.tenant_id = n.tenant_id AND g.user_id IS NOT NULL
+         WHERE n.tenant_id = $1 AND n.notice_id = $2 AND n.status = 'published'
+           AND EXISTS (SELECT 1 FROM academics.student_guardian_links gl0 WHERE gl0.guardian_id = g.guardian_id)
+           AND (
+               n.target_audience IN ('all', 'guardians')
+               OR (n.target_audience = 'students' AND (n.target_batch_id IS NULL OR EXISTS (
+                   SELECT 1 FROM academics.enrollments e
+                   JOIN academics.student_guardian_links gl ON gl.student_id = e.student_id
+                   WHERE gl.guardian_id = g.guardian_id AND e.batch_id = n.target_batch_id
+                     AND e.status IN ('enrolled', 'confirmed', 'active', 'approved'))))
+               OR (n.target_audience = 'individual' AND n.target_student_ids && ARRAY(
+                   SELECT gl.student_id FROM academics.student_guardian_links gl WHERE gl.guardian_id = g.guardian_id))
+           )
+           AND (n.branch_id IS NULL OR EXISTS (
+               SELECT 1 FROM academics.students st
+               JOIN academics.student_guardian_links gl ON gl.student_id = st.student_id
+               WHERE gl.guardian_id = g.guardian_id AND st.branch_id = n.branch_id))`,
+        [tenantId, noticeId]);
+    return rows.map(r => r.user_id);
+}
+
+/**
+ * Notifies parents in their portal. Pass the students concerned (their guardians are resolved) or explicit user ids.
+ * Never throws: a failed notification must not fail the action that caused it.
+ */
+export async function notifyGuardians(input: Omit<EmitNotificationInput, 'recipientUserIds' | 'link'> & {
+    studentIds?: string[];
+    userIds?: string[];
+    page: PortalPage;
+}): Promise<string | null> {
+    try {
+        const { studentIds, userIds, page, ...rest } = input;
+        const candidates = userIds ?? await guardianUserIdsForStudents(input.tenantId, studentIds ?? []);
+        if (candidates.length === 0) return null;
+        // A parent who is also staff here works in the dashboard (and gets the staff copy there): no portal duplicate
+        const staff = await query<{ user_id: string }>(
+            `SELECT DISTINCT user_id FROM tenant.memberships
+             WHERE tenant_id = $1 AND is_active AND role <> 'Guardian' AND user_id::text = ANY($2::text[])`,
+            [input.tenantId, candidates]);
+        const staffIds = new Set(staff.map(r => r.user_id));
+        const recipients = candidates.filter(id => !staffIds.has(id));
+        if (recipients.length === 0) return null;
+        return await emitNotification({ ...rest, link: `/portal?page=${page}`, recipientUserIds: recipients });
+    } catch (err) {
+        console.error('[Notifications] notifyGuardians failed:', err);
+        return null;
+    }
+}
+
+/**
+ * Academy admins who should hear about a parent's action: every TenantAdmin, Branch Managers of the child's branch
+ * (or all of them when the branch is unknown) and, with `includeFinance`, Finance users of that branch.
+ */
+export async function academyManagerIds(tenantId: string, branchId: string | null, opts: { includeFinance?: boolean } = {}): Promise<string[]> {
+    const rows = await query<{ user_id: string }>(
+        `SELECT DISTINCT m.user_id
+         FROM tenant.memberships m JOIN identity_app.users u ON u.user_id = m.user_id
+         WHERE m.tenant_id = $1 AND m.is_active AND u.is_active AND NOT u.is_suspended
+           AND (m.role = 'TenantAdmin'
+                OR ((m.role = 'BranchManager' OR ($3 AND m.role = 'Finance'))
+                    AND ($2::uuid IS NULL OR m.branch_id IS NULL OR m.branch_id = $2::uuid)))`,
+        [tenantId, branchId, Boolean(opts.includeFinance)]);
+    return rows.map(r => r.user_id);
 }

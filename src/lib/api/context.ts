@@ -3,6 +3,7 @@ import { can, verifyToken, type Permission, type UserRole } from '@/lib/auth';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 import { callFn } from '@/lib/db/db';
 import { staffMembership } from '@/lib/api/scope';
+import { query } from '@/lib/db/db';
 
 /**
  * Tenant Context Derivation & RBAC Resolution
@@ -64,6 +65,21 @@ const accessInFlight = new Map<string, Promise<AccessState>>();
 
 export function invalidateUserAccess(userId: string) {
     accessCache.delete(userId);
+    for (const key of membershipCache.keys()) if (key.startsWith(`${userId}|`)) membershipCache.delete(key);
+}
+
+// Same short cache for "is this user still an active member of this academy?"
+const membershipCache = new Map<string, { active: boolean; at: number }>();
+
+async function activeMember(userId: string, tenantId: string): Promise<boolean> {
+    const key = `${userId}|${tenantId}`;
+    const cached = membershipCache.get(key);
+    if (cached && Date.now() - cached.at < ACCESS_TTL_MS) return cached.active;
+    const [row] = await query<{ active: boolean }>(
+        `SELECT EXISTS (SELECT 1 FROM tenant.memberships WHERE user_id = $1 AND tenant_id = $2 AND is_active) AS active`, [userId, tenantId]);
+    const active = Boolean(row?.active);
+    membershipCache.set(key, { active, at: Date.now() });
+    return active;
 }
 
 async function userAccess(userId: string): Promise<AccessState> {
@@ -110,6 +126,10 @@ export async function checkAccountAccess(req: NextRequest, context: RequestConte
     if (!state.exists) return deny(401, 'Unauthorized', 'This account no longer exists. Sign in again.');
     if (state.isSuspended) return deny(403, 'Account Suspended', 'Your account has been suspended. Please contact ClassSphere support.');
     if (!state.isActive) return deny(403, 'Account Inactive', 'This account is inactive. Please contact your administrator.');
+    // A session for an academy stops working as soon as the membership there is deactivated or removed
+    if (context.tenantId && !context.isPlatformAdmin && !(await activeMember(context.actorId, context.tenantId))) {
+        return deny(403, 'Account Inactive', 'Your access to this academy has been deactivated. Please contact your administrator.');
+    }
     return null;
 }
 

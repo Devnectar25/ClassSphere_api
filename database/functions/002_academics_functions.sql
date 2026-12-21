@@ -383,7 +383,8 @@ BEGIN
             v_item->>'remarks',
             p_actor_id
         )
-        ON CONFLICT (tenant_id, batch_id, student_id, session_date)
+        -- Matches uq_attendance_batch_date (partial, batch-wide rows) and the older full unique constraint alike
+        ON CONFLICT (tenant_id, batch_id, student_id, session_date) WHERE subject_id IS NULL
         DO UPDATE SET
             status = EXCLUDED.status,
             remarks = EXCLUDED.remarks,

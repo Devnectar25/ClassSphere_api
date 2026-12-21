@@ -7,7 +7,7 @@ import {
     getStudentCourseFeeBreakdown,
     processCoursePayment
 } from '@/lib/billing/fee-installments';
-import { emitNotification } from '@/lib/notifications/service';
+import { emitNotification, notifyGuardians } from '@/lib/notifications/service';
 
 /**
  * Payments & Receipts API
@@ -93,6 +93,20 @@ export async function POST(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'studentId or a valid invoiceId is required.');
         }
 
+        // A branch-restricted user (or Staff limited to batches) may only record payments for students they can reach
+        await requireStudentInScope(context, String(effectiveStudentId));
+
+        // Overpayment is allowed on purpose: the excess becomes advance credit (see tests/course-transfer-credits.test.ts).
+        // The UI asks for confirmation before recording more than is due; here only the column limit is enforced.
+        if (numAmount > 99_999_999.99) {
+            return problem(context, req, 400, 'Validation Error', 'Payment amount is too large.');
+        }
+        // The Dues page's Razorpay test checkout sends ids like pay_TEST_…; they are never accepted in production
+        const testIds = [gatewayOrderId, gatewayPaymentId, paymentReference].some(v => typeof v === 'string' && /_TEST_/.test(v));
+        if (testIds && process.env.NODE_ENV === 'production') {
+            return problem(context, req, 400, 'Validation Error', 'Test-mode Razorpay payments cannot be recorded in production.');
+        }
+
         const result = await processCoursePayment({
             tenantId: context.tenantId,
             studentId: effectiveStudentId,
@@ -125,6 +139,13 @@ export async function POST(req: NextRequest) {
             entityId: invoiceId || effectiveStudentId,
             link: '/dashboard/payments',
             createdBy: context.actorId,
+        });
+        await notifyGuardians({
+            tenantId: context.tenantId, studentIds: [String(effectiveStudentId)], page: 'fees',
+            module: 'payments', eventType: 'payment.received.parent',
+            title: 'Payment received',
+            message: `We received ₹${numAmount.toLocaleString('en-IN')}${stu?.full_name ? ` for ${stu.full_name}` : ''} via ${paymentMethod || 'Cash'}. Your receipt is in Fees & Payments.`,
+            entityType: 'payment', entityId: invoiceId || String(effectiveStudentId), createdBy: context.actorId,
         });
 
         return ok(context, result);

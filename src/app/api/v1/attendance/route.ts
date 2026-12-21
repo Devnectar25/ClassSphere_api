@@ -3,6 +3,7 @@ import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { batchInScope, requireStudentInScope, staffScope } from '@/lib/api/scope';
+import { ensureAttendanceSchema } from '@/lib/attendance/schema';
 import {
     getAttendanceAudit,
     getStaffDaily,
@@ -115,20 +116,8 @@ export async function GET(req: NextRequest) {
             return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance.');
         }
         try {
-            await query(`
-                CREATE TABLE IF NOT EXISTS tenant.staff_attendance_records (
-                    attendance_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                    tenant_id UUID NOT NULL,
-                    branch_id UUID,
-                    user_id UUID NOT NULL,
-                    session_date DATE NOT NULL,
-                    status VARCHAR(20) NOT NULL DEFAULT 'present' CHECK (status IN ('present', 'absent', 'excused', 'late')),
-                    remarks TEXT,
-                    recorded_by_actor_id UUID NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-                    UNIQUE(tenant_id, user_id, session_date)
-                );
-            `);
+            // tenant.staff_attendance_records comes from migration 034
+            await ensureAttendanceSchema();
 
             const branchParam = params.get('branchId');
             const effectiveBranch = context.restrictedBranchId ?? ((branchParam && branchParam !== 'all') ? branchParam : context.branchId);
@@ -292,12 +281,9 @@ export async function POST(req: NextRequest) {
                 [studentId, context.tenantId]
             );
             batchId = enrolled[0]?.batch_id;
+            // No guessing: a student without an active enrollment cannot be marked against some other batch
             if (!batchId) {
-                const anyBatch = await query<{ batch_id: string }>(
-                    `SELECT batch_id FROM academics.batches WHERE tenant_id = $1 AND status = 'active' LIMIT 1`,
-                    [context.tenantId]
-                );
-                batchId = anyBatch[0]?.batch_id;
+                return problem(context, req, 400, 'Validation Error', 'This student has no active enrollment. Choose the batch to mark attendance for.');
             }
         }
 

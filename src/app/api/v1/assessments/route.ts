@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { notifyGuardians } from '@/lib/notifications/service';
 import { callFn } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
@@ -38,7 +39,13 @@ export async function POST(req: NextRequest) {
         const body = await req.json();
         if (!body?.studentId) return problem(context, req, 400, 'Validation Error', 'Choose a student.');
         await requireStudentInScope(context, body.studentId);
-        return ok(context, await callFn('activities.fn_assessment_save', context.tenantId, context.actorId, { ...body, assessmentId: null }), 201);
+        const result = await callFn('activities.fn_assessment_save', context.tenantId, context.actorId, { ...body, assessmentId: null });
+        await notifyGuardians({
+            tenantId: context.tenantId, studentIds: [String(body.studentId)], page: 'activities', module: 'tests',
+            eventType: 'assessment.added.parent', title: 'New skill report',
+            message: 'A new skill assessment for your child is available.', entityType: 'assessment', createdBy: context.actorId,
+        });
+        return ok(context, result, 201);
     } catch (err) {
         return fail(err, context, req);
     }

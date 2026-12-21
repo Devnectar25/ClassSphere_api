@@ -1,9 +1,16 @@
 import { NextRequest } from 'next/server';
-import { callFn } from '@/lib/db/db';
+import { callFn, query } from '@/lib/db/db';
+import * as v from '@/lib/api/validate';
+import { academyToday } from '@/lib/billing/course-period';
+
+async function batchInBranch(tenantId: string, batchId: string, branchId: string) {
+    const [row] = await query(`SELECT 1 FROM academics.batches WHERE tenant_id = $1 AND batch_id::text = $2 AND branch_id = $3`, [tenantId, batchId, branchId]);
+    return Boolean(row);
+}
 import { authorize } from '@/lib/api/context';
 import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { requireAssignedBatch, requireStudentInScope } from '@/lib/api/scope';
+import { requireStudentInScope, batchInScope } from '@/lib/api/scope';
 import { branchForWrite, requireRecordInScope } from '@/lib/activities/scope';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -21,7 +28,9 @@ export async function GET(req: NextRequest) {
     try {
         const date = req.nextUrl.searchParams.get('date');
         if (date && !DATE.test(date)) return problem(context, req, 400, 'Validation Error', 'date must be YYYY-MM-DD.');
-        return ok(context, await callFn('activities.fn_facility_list', context.tenantId, context.branchId, date || new Date().toISOString().slice(0, 10)));
+        // A real calendar date (2026-02-30 → friendly 400, QA S-004); default: the academy's today, not UTC
+        const day = date ? v.date(date, 'date') : await academyToday({ query }, context.tenantId);
+        return ok(context, await callFn('activities.fn_facility_list', context.tenantId, context.branchId, day));
     } catch (err) {
         return fail(err, context, req);
     }
@@ -35,7 +44,12 @@ export async function POST(req: NextRequest) {
         if (body?.action === 'book') {
             await requireRecordInScope(context, 'facility', body.facilityId);
             if (typeof body.studentId === 'string' && body.studentId) await requireStudentInScope(context, body.studentId);
-            if (typeof body.batchId === 'string' && body.batchId) await requireAssignedBatch(context, body.batchId);
+            // The training session must be one this user may work with: own branch and, for Staff, assigned (QA S-015)
+            if (typeof body.batchId === 'string' && body.batchId && !(await batchInScope(context, body.batchId))) {
+                return problem(context, req, 403, 'Forbidden', context.restrictedBranchId && !(await batchInBranch(context.tenantId, body.batchId, context.restrictedBranchId))
+                    ? 'This training session belongs to another branch.'
+                    : 'This training session is not assigned to you.');
+            }
             return ok(context, await callFn('activities.fn_booking_create', context.tenantId, context.actorId, body), 201);
         }
         if (!context.isPlatformAdmin && !can(context.actorRole, 'branches.write')) {

@@ -3,8 +3,36 @@ import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { branchIdsInScope } from '@/lib/api/scope';
-import { hashPassword } from '@/lib/auth';
+import * as v from '@/lib/api/validate';
 import { emitNotification } from '@/lib/notifications/service';
+
+/** Validated branch fields shared by create and update. */
+async function readBranch(tenantId: string, body: Record<string, unknown>, branchId: string | null) {
+    const name = v.requiredText(body.name, 'Branch name', { min: 2, max: 150 });
+    if (!/[a-zA-Z]/.test(name)) v.invalid('Branch name must contain letters.');
+    const code = v.requiredText(body.code, 'Branch code', { max: 20 }).toUpperCase();
+    if (!/^[A-Z0-9][A-Z0-9_-]*$/.test(code)) v.invalid('Branch code may use letters, numbers, hyphens and underscores only.');
+    const address = v.text(body.address, 'Address', { max: 500, optional: true });
+    const phone = v.phone(body.phone, 'Phone number', { optional: true });
+    const [dup] = await query<{ name: string }>(
+        `SELECT name FROM tenant.branches WHERE tenant_id = $1 AND LOWER(TRIM(name)) = LOWER($2) AND ($3::uuid IS NULL OR branch_id <> $3::uuid) LIMIT 1`,
+        [tenantId, name, branchId]);
+    if (dup) throw Object.assign(new Error(`A branch named "${dup.name}" already exists.`), { code: '23505' });
+    return { name, code, address, phone };
+}
+
+/** Refuses, before anything is written, a chosen head who is a member of this academy in a role other than Branch Manager. */
+async function assertHeadAllowed(tenantId: string, headUserId: unknown) {
+    if (typeof headUserId !== 'string' || !headUserId.trim()) return;
+    const roles = await query<{ role: string; full_name: string }>(
+        `SELECT m.role, u.full_name FROM tenant.memberships m JOIN identity_app.users u ON u.user_id = m.user_id
+         WHERE m.tenant_id = $1 AND m.user_id::text = $2`, [tenantId, headUserId.trim()]);
+    if (roles.length > 0 && !roles.some(r => r.role === 'BranchManager')) {
+        v.invalid(`${roles[0].full_name} is a ${roles[0].role} user. Only Branch Managers can head a branch: create a Branch Manager in Users & Roles, or change this user's role there first.`);
+    }
+}
+
+const DUPLICATE_CODE = { branches_tenant_id_code_key: 'A branch with this code already exists. Choose a different code.' };
 
 /**
  * Ensures that a Branch Manager is properly linked or created as a user with
@@ -29,9 +57,11 @@ export async function syncBranchManager(
     }
 
     if (resolvedUserId) {
+        // Only a member of this academy can head one of its branches
         const [u] = await query<{ user_id: string; full_name: string }>(
-            `SELECT user_id, full_name FROM identity_app.users WHERE user_id = $1`,
-            [resolvedUserId]
+            `SELECT u.user_id, u.full_name FROM identity_app.users u
+             WHERE u.user_id = $1 AND EXISTS (SELECT 1 FROM tenant.memberships m WHERE m.user_id = u.user_id AND m.tenant_id = $2)`,
+            [resolvedUserId, tenantId]
         );
         if (u) {
             resolvedName = cleanName || u.full_name;
@@ -41,59 +71,18 @@ export async function syncBranchManager(
     }
 
     if (!resolvedUserId && cleanName) {
-        // 1. Try finding within tenant memberships
-        const [tenantUser] = await query<{ user_id: string; full_name: string }>(
+        // A typed name links only to an existing Branch Manager of this academy. Otherwise it stays a plain label:
+        // no sign-in is created, nobody from another academy is attached and no one's role is changed.
+        const [manager] = await query<{ user_id: string; full_name: string }>(
             `SELECT u.user_id, u.full_name FROM identity_app.users u
              JOIN tenant.memberships m ON m.user_id = u.user_id
-             WHERE m.tenant_id = $1 AND LOWER(TRIM(u.full_name)) = LOWER(TRIM($2))
+             WHERE m.tenant_id = $1 AND m.role = 'BranchManager' AND LOWER(TRIM(u.full_name)) = LOWER(TRIM($2))
              LIMIT 1`,
             [tenantId, cleanName]
         );
-
-        if (tenantUser) {
-            resolvedUserId = tenantUser.user_id;
-            resolvedName = tenantUser.full_name;
-        } else {
-            // 2. Try finding anywhere in identity_app.users
-            const [globalUser] = await query<{ user_id: string; full_name: string }>(
-                `SELECT user_id, full_name FROM identity_app.users
-                 WHERE LOWER(TRIM(full_name)) = LOWER(TRIM($1))
-                 ORDER BY last_login_at DESC NULLS LAST, created_at DESC
-                 LIMIT 1`,
-                [cleanName]
-            );
-
-            if (globalUser) {
-                resolvedUserId = globalUser.user_id;
-                resolvedName = globalUser.full_name;
-            } else {
-                // 3. Create a new user in identity_app.users
-                const [tenantOrg] = await query<{ slug: string }>(
-                    `SELECT slug FROM tenant.organizations WHERE tenant_id = $1`,
-                    [tenantId]
-                );
-                const baseSlug = tenantOrg?.slug || 'academy';
-                const nameSlug = cleanName.toLowerCase().replace(/[^a-z0-9]/g, '.').replace(/\.+/g, '.').replace(/^\.|\.$/g, '') || 'manager';
-                let candidateEmail = `${nameSlug}@${baseSlug}.com`;
-
-                const [emailExists] = await query<{ user_id: string }>(
-                    `SELECT user_id FROM identity_app.users WHERE LOWER(email) = LOWER($1)`,
-                    [candidateEmail]
-                );
-                if (emailExists) {
-                    candidateEmail = `${nameSlug}.${Math.floor(1000 + Math.random() * 9000)}@${baseSlug}.com`;
-                }
-
-                const defaultPasswordHash = hashPassword('Welcome@123');
-                const [newUser] = await query<{ user_id: string }>(
-                    `INSERT INTO identity_app.users (full_name, email, password_hash, is_active, email_verified_at)
-                     VALUES ($1, $2, $3, true, clock_timestamp())
-                     RETURNING user_id`,
-                    [cleanName, candidateEmail, defaultPasswordHash]
-                );
-                resolvedUserId = newUser?.user_id || null;
-                resolvedName = cleanName;
-            }
+        if (manager) {
+            resolvedUserId = manager.user_id;
+            resolvedName = manager.full_name;
         }
     }
 
@@ -118,10 +107,8 @@ export async function syncBranchManager(
             );
 
             if (other) {
-                await query(
-                    `UPDATE tenant.memberships SET role = 'BranchManager', branch_id = $1, is_active = true WHERE membership_id = $2`,
-                    [branchId, other.membership_id]
-                );
+                // Never swap someone's role as a side effect of editing a branch (they would silently lose e.g. billing access)
+                v.invalid(`${resolvedName ?? 'This user'} is a ${other.role} user. Only Branch Managers can head a branch: create a Branch Manager in Users & Roles, or change this user's role there first.`);
             } else {
                 await query(
                     `INSERT INTO tenant.memberships (tenant_id, user_id, branch_id, role, title, is_active)
@@ -209,11 +196,13 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'branches.write');
     if (context instanceof Response) return context;
     try {
-        const { name, code, address, phone, headUserId, headName, isPrimary, isActive } = await req.json();
-        if (!name?.trim() || !code?.trim()) return problem(context, req, 400, 'Validation Error', 'Branch name and code are required.');
+        const body = await req.json();
+        const { headUserId, headName, isPrimary, isActive } = body;
+        const { name, code, address, phone } = await readBranch(context.tenantId, body, null);
+        await assertHeadAllowed(context.tenantId, headUserId);
 
         const result = await callFn<{ success: boolean; branchId: string }>('tenant.fn_branch_create',
-            context.tenantId, name.trim(), String(code).trim().toUpperCase(), address?.trim() || null, phone?.trim() || null, context.actorId);
+            context.tenantId, name, code, address, phone, context.actorId);
 
         if (result?.branchId) {
             const synced = await syncBranchManager(context.tenantId, result.branchId, headUserId, headName);
@@ -221,10 +210,10 @@ export async function POST(req: NextRequest) {
             await callFn('tenant.fn_branch_update',
                 context.tenantId,
                 result.branchId,
-                name.trim(),
-                String(code).trim().toUpperCase(),
-                address?.trim() || null,
-                phone?.trim() || null,
+                name,
+                code,
+                address,
+                phone,
                 synced.userId,
                 isPrimary !== undefined ? Boolean(isPrimary) : null,
                 isActive !== undefined ? Boolean(isActive) : true,
@@ -237,7 +226,7 @@ export async function POST(req: NextRequest) {
                 module: 'branches',
                 eventType: 'branch.created',
                 title: 'New Branch Created',
-                message: `Branch "${name.trim()}" (${String(code).trim().toUpperCase()}) has been created.`,
+                message: `Branch "${name}" (${code}) has been created.`,
                 priority: 'normal',
                 entityType: 'branch',
                 entityId: result.branchId,
@@ -248,6 +237,8 @@ export async function POST(req: NextRequest) {
 
         return ok(context, result, 201);
     } catch (err) {
+        const dup = v.conflictMessage(err, DUPLICATE_CODE);
+        if (dup) return problem(context, req, 409, 'Conflict', dup);
         return fail(err, context, req);
     }
 }
@@ -259,20 +250,23 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'branches.write');
     if (context instanceof Response) return context;
     try {
-        const { branchId, name, code, address, phone, headUserId, headName, isPrimary, isActive } = await req.json();
-        if (!branchId || !name?.trim() || !code?.trim()) {
-            return problem(context, req, 400, 'Validation Error', 'Branch ID, name and code are required.');
-        }
+        const body = await req.json();
+        const { headUserId, headName, isPrimary, isActive } = body;
+        const branchId = v.uuid(body.branchId, 'Branch ID') as string;
+        const [owned] = await query(`SELECT 1 FROM tenant.branches WHERE branch_id = $1 AND tenant_id = $2`, [branchId, context.tenantId]);
+        if (!owned) return problem(context, req, 404, 'Not Found', 'Branch not found.');
+        const { name, code, address, phone } = await readBranch(context.tenantId, body, branchId);
+        await assertHeadAllowed(context.tenantId, headUserId);
 
         const synced = await syncBranchManager(context.tenantId, branchId, headUserId, headName);
 
         const result = await callFn('tenant.fn_branch_update',
             context.tenantId,
             branchId,
-            name.trim(),
-            String(code).trim().toUpperCase(),
-            address || null,
-            phone || null,
+            name,
+            code,
+            address,
+            phone,
             synced.userId,
             isPrimary !== undefined ? Boolean(isPrimary) : null,
             isActive !== undefined ? Boolean(isActive) : true,
@@ -285,7 +279,7 @@ export async function PUT(req: NextRequest) {
             module: 'branches',
             eventType: 'branch.updated',
             title: 'Branch Updated',
-            message: `Branch "${name.trim()}" (${String(code).trim().toUpperCase()}) details were updated.`,
+            message: `Branch "${name}" (${code}) details were updated.`,
             priority: 'low',
             entityType: 'branch',
             entityId: branchId,
@@ -295,6 +289,8 @@ export async function PUT(req: NextRequest) {
 
         return ok(context, result);
     } catch (err) {
+        const dup = v.conflictMessage(err, DUPLICATE_CODE);
+        if (dup) return problem(context, req, 409, 'Conflict', dup);
         return fail(err, context, req);
     }
 }

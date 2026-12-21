@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { callFn } from '@/lib/db/db';
-import { hashPassword, verifyPassword, verifyResetChallenge } from '@/lib/auth';
+import { hashPassword, passwordVersion, verifyPassword, verifyResetChallenge } from '@/lib/auth';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 import { findUser } from '@/lib/api/session';
 
@@ -56,8 +56,9 @@ export async function POST(req: NextRequest) {
         }
 
         const user = await findUser(null, challenge.userId);
-        if (!user || !user.isActive) {
-            return fail(404, 'Account Not Found', 'Account not found or inactive.');
+        // Same answer for a missing account as for a spent code, so the reset flow never reveals accounts
+        if (!user || !user.isActive || passwordVersion(user.passwordHash) !== challenge.pv) {
+            return fail(400, 'Invalid Reset Session', 'This code has already been used or is no longer valid. Please request a new one.');
         }
 
         if (verifyPassword(newPassword, user.passwordHash)) {
