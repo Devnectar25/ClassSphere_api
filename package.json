@@ -12,10 +12,17 @@
     "test": "node --env-file-if-exists=.env --experimental-strip-types --no-warnings --test tests/platform-integration.test.ts",
     "test:billing": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/course-transfer-credits.test.ts",
     "test:activities": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/activities.test.ts",
+    "test:flows": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/flow-audit.test.ts",
+    "test:sports": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/sports-workflows.test.ts",
     "test:access": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/staff-access.test.ts",
     "db:dump": "node --env-file-if-exists=.env --experimental-strip-types --no-warnings database/dump.ts",
     "test:assignment": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/instructor-assignment.test.ts",
-    "test:finance": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/expenses-payroll.test.ts"
+    "test:finance": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/expenses-payroll.test.ts",
+    "test:schema": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/schema-integrity.test.ts",
+    "test:notices": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/notice-reminders.test.ts",
+    "test:practice": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/practice-logs.test.ts",
+    "test:notifications": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/module-notifications.test.ts",
+    "test:tournaments": "node --import ./tests/alias-hooks.mjs --experimental-strip-types --no-warnings --test tests/tournaments.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "0.5.10",

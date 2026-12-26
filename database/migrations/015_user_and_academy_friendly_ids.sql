@@ -93,5 +93,4 @@ FOR EACH ROW
 EXECUTE FUNCTION tenant.fn_trg_set_academy_code();
 
 -- 7. Add indexes for fast lookup
-CREATE INDEX IF NOT EXISTS ix_users_user_code ON identity_app.users(user_code);
-CREATE INDEX IF NOT EXISTS ix_organizations_academy_code ON tenant.organizations(academy_code);
+-- user_code and academy_code: UNIQUE constraints already index them (migration 039 dropped the duplicates)

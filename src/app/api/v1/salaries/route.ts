@@ -42,7 +42,17 @@ export async function POST(req: NextRequest) {
     try {
         const body = await req.json();
         if (body?.action !== 'generate') return problem(context, req, 400, 'Validation Error', "action must be 'generate'.");
-        return ok(context, await generatePayroll(context.tenantId, context.actorId, readMonth(body.month)), 201);
+        const month = readMonth(body.month);
+        const generated = await generatePayroll(context.tenantId, context.actorId, month);
+        if (generated.created > 0) {
+            const label = new Date(`${month.slice(0, 7)}-01T00:00:00Z`).toLocaleDateString('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+            await emitNotification({
+                tenantId: context.tenantId, module: 'payroll', eventType: 'payroll.generated', title: 'Payroll generated',
+                message: `Payroll for ${label} has been generated for ${generated.created} staff member${generated.created === 1 ? '' : 's'}.`,
+                entityType: 'payroll', link: '/dashboard/salaries', createdBy: context.actorId,
+            });
+        }
+        return ok(context, generated, 201);
     } catch (err) {
         return fail(err, context, req);
     }
@@ -79,6 +89,15 @@ export async function PUT(req: NextRequest) {
                     `SELECT m.user_id, p.net_amount::text AS net, to_char(p.period_month, 'Mon YYYY') AS month
                      FROM billing.salary_payouts p JOIN tenant.memberships m ON m.membership_id = p.membership_id
                      WHERE p.tenant_id = $1 AND p.payout_id::text = ANY($2::text[]) AND p.status = 'paid'`, [context.tenantId, ids.map(String)]);
+                if (rows.length > 0) {
+                    await emitNotification({
+                        tenantId: context.tenantId, module: 'payroll', eventType: 'payroll.paid', title: 'Salaries paid',
+                        message: rows.length === 1
+                            ? `A salary for ${rows[0].month} (${await academyMoney(context.tenantId, Number(rows[0].net))}) has been paid.`
+                            : `${rows.length} salaries for ${rows[0].month} have been paid.`,
+                        entityType: 'payroll', link: '/dashboard/salaries', createdBy: context.actorId,
+                    });
+                }
                 for (const r of rows) {
                     await emitNotification({
                         tenantId: context.tenantId, module: 'fees', eventType: 'salary.paid', title: 'Salary paid',

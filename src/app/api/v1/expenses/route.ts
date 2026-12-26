@@ -4,7 +4,8 @@ import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import * as v from '@/lib/api/validate';
 import { writeAudit } from '@/lib/billing/credit-ledger';
-import { EXPENSE_CATEGORIES, expenseInScope, insertExpense, listExpenses, readExpense } from '@/lib/finance/expenses';
+import { notifyExpense } from '@/lib/notifications/activity';
+import { expenseInScope, insertExpense, listExpenses, readExpense } from '@/lib/finance/expenses';
 
 /**
  * Expense tracker.
@@ -21,9 +22,7 @@ export async function GET(req: NextRequest) {
     try {
         const p = req.nextUrl.searchParams;
         const category = p.get('category');
-        if (category && category !== 'all' && !(EXPENSE_CATEGORIES as readonly string[]).includes(category)) {
-            return problem(context, req, 400, 'Validation Error', 'Unknown category.');
-        }
+        if (category && category.length > 60) return problem(context, req, 400, 'Validation Error', 'Unknown category.');
         const from = v.date(p.get('from'), 'From', { optional: true });
         const to = v.date(p.get('to'), 'To', { optional: true });
         if (from && to && to < from) return problem(context, req, 400, 'Validation Error', 'To date must be on or after the from date.');
@@ -44,6 +43,7 @@ export async function POST(req: NextRequest) {
     try {
         const e = await readExpense(context, await req.json());
         const expenseId = await withTransaction(tx => insertExpense(tx, context.tenantId, context.actorId, e));
+        await notifyExpense(context, expenseId, 'added');
         return ok(context, { expenseId }, 201);
     } catch (err) {
         return fail(err, context, req);
@@ -66,6 +66,7 @@ export async function PUT(req: NextRequest) {
                 [current.expense_id, e.branchId, e.category, e.title, e.amount, e.expenseDate, e.paymentMethod, e.vendor, e.reference, e.notes]);
             await writeAudit(tx, { tenantId: context.tenantId, actorId: context.actorId, action: 'expense.updated', entityType: 'expense', entityId: current.expense_id, details: e });
         });
+        await notifyExpense(context, current.expense_id, 'updated');
         return ok(context, { expenseId: current.expense_id });
     } catch (err) {
         return fail(err, context, req);
@@ -80,14 +81,16 @@ export async function DELETE(req: NextRequest) {
         if (current.source === 'payroll') return problem(context, req, 409, 'Conflict', 'Salary payments are undone in Staff Salaries.');
         // ?permanent=true removes the expense (manual ones only); a full copy is kept in the audit log
         if (req.nextUrl.searchParams.get('permanent') === 'true') {
-            await withTransaction(async tx => {
+            const removed = await withTransaction(async tx => {
                 const [row] = await tx.query<Record<string, unknown>>(
                     `DELETE FROM billing.expenses WHERE tenant_id = $1 AND expense_id = $2 AND source = 'manual'
                      RETURNING category, title, amount::text AS amount, expense_date::text AS "expenseDate", payment_method AS "paymentMethod", vendor, reference, notes, branch_id AS "branchId", is_void AS "isVoid"`,
                     [context.tenantId, current.expense_id]);
                 if (!row) throw Object.assign(new Error('Expense not found.'), { code: 'P0002' });
                 await writeAudit(tx, { tenantId: context.tenantId, actorId: context.actorId, action: 'expense.deleted', entityType: 'expense', entityId: current.expense_id, details: row });
+                return row;
             });
+            await notifyExpense(context, current.expense_id, 'deleted', { description: String(removed.title ?? ''), category: String(removed.category ?? ''), amount: String(removed.amount ?? '0'), branchId: (removed.branchId as string | null) ?? null });
             return ok(context, { expenseId: current.expense_id, deleted: true });
         }
         if (current.is_void) return problem(context, req, 409, 'Conflict', 'This expense is already void.');
@@ -96,6 +99,7 @@ export async function DELETE(req: NextRequest) {
             await tx.query(`UPDATE billing.expenses SET is_void = TRUE, void_reason = $2, updated_at = clock_timestamp() WHERE expense_id = $1`, [current.expense_id, reason]);
             await writeAudit(tx, { tenantId: context.tenantId, actorId: context.actorId, action: 'expense.voided', entityType: 'expense', entityId: current.expense_id, details: { reason } });
         });
+        await notifyExpense(context, current.expense_id, 'voided');
         return ok(context, { expenseId: current.expense_id, isVoid: true });
     } catch (err) {
         return fail(err, context, req);

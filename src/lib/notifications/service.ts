@@ -16,6 +16,19 @@ export type NotificationModule =
     | 'notices'
     | 'welcome_kits'
     | 'advisory'
+    // Sports academy and back-office modules (each has its own page and page bell)
+    | 'memberships'
+    | 'teams'
+    | 'matches'
+    | 'tournaments'
+    | 'facilities'
+    | 'assessments'
+    | 'equipment'
+    | 'expenses'
+    | 'payroll'
+    | 'staff'
+    | 'achievements'
+    | 'events'
     | 'system';
 
 export type NotificationPriority = 'urgent' | 'high' | 'normal' | 'low';
@@ -132,13 +145,13 @@ async function resolveEligibleRecipients(input: EmitNotificationInput): Promise<
         }
 
         if (m.role === 'BranchManager') {
-            // BranchManager sees activities in their branch (or academy-wide events)
-            recipients.add(m.user_id);
+            // BranchManager sees activities in their branch (or academy-wide events); salaries are for admins and Finance only
+            if (input.module !== 'payroll') recipients.add(m.user_id);
             continue;
         }
 
         if (m.role === 'Finance') {
-            if (input.module === 'fees' || input.module === 'invoices' || input.module === 'payments') {
+            if (input.module === 'fees' || input.module === 'invoices' || input.module === 'payments' || input.module === 'expenses' || input.module === 'payroll') {
                 recipients.add(m.user_id);
             } else if (input.module === 'notices' && (!input.targetAudience || input.targetAudience === 'all' || input.targetAudience === 'staff')) {
                 recipients.add(m.user_id);
@@ -151,7 +164,8 @@ async function resolveEligibleRecipients(input: EmitNotificationInput): Promise<
             const isStaffAttendance = input.entityType === 'staff_attendance' || input.eventType.startsWith('staff.');
             if (isStaffAttendance) continue;
 
-            const academicModules: NotificationModule[] = ['attendance', 'tests', 'courses', 'batches', 'notices'];
+            // Coaches: their teaching and the sports activities of their batches (no money, staff or payroll matters)
+            const academicModules: NotificationModule[] = ['attendance', 'tests', 'courses', 'batches', 'notices', 'teams', 'matches', 'tournaments', 'events', 'assessments', 'facilities', 'achievements'];
             if (!academicModules.includes(input.module)) continue;
 
             if (input.module === 'notices') {
@@ -200,7 +214,7 @@ async function resolveEligibleRecipients(input: EmitNotificationInput): Promise<
             }
 
             if (isReception) {
-                const receptionModules: NotificationModule[] = ['students', 'guardians', 'id_cards', 'welcome_kits'];
+                const receptionModules: NotificationModule[] = ['students', 'guardians', 'id_cards', 'welcome_kits', 'memberships', 'facilities', 'equipment'];
                 if (receptionModules.includes(input.module) || (input.module === 'notices' && (!input.targetAudience || input.targetAudience === 'all' || input.targetAudience === 'staff'))) {
                     recipients.add(m.user_id);
                 }
@@ -209,7 +223,7 @@ async function resolveEligibleRecipients(input: EmitNotificationInput): Promise<
 
             // General Staff: student registration, guardians, student attendance, welcome kits, id cards, notices
             if (isStaffAttendance) continue;
-            const generalStaffModules: NotificationModule[] = ['students', 'guardians', 'id_cards', 'welcome_kits', 'attendance', 'notices'];
+            const generalStaffModules: NotificationModule[] = ['students', 'guardians', 'id_cards', 'welcome_kits', 'attendance', 'notices', 'memberships', 'facilities', 'equipment', 'achievements'];
             if (!generalStaffModules.includes(input.module)) continue;
 
             if (input.module === 'notices') {
@@ -601,6 +615,55 @@ export async function syncScheduledReminders(tenantId: string, force = false): P
             });
         }
 
+        // 6b. Notices about to expire: a reminder to the same people as the notice, once, when the chosen number
+        // of days before expiry is reached (migration 041). A notice published inside that window gets none.
+        try {
+            const expiring = await query<{
+                notice_id: string; title: string; content: string; notice_type: string; priority: string;
+                branch_id: string | null; target_batch_id: string | null; target_audience: string | null;
+                expires_label: string; expires_key: string;
+            }>(
+                `SELECT n.notice_id, n.title, n.content, n.notice_type, n.priority, n.branch_id, n.target_batch_id, n.target_audience,
+                        to_char(n.expires_at AT TIME ZONE o.timezone, 'DD Mon YYYY, HH12:MI AM') AS expires_label,
+                        (extract(epoch FROM n.expires_at))::bigint::text AS expires_key
+                 FROM engagement.notices n
+                 JOIN tenant.organizations o ON o.tenant_id = n.tenant_id
+                 WHERE n.tenant_id = $1 AND (n.status = 'published' OR (n.status = 'scheduled' AND n.published_at <= now()))
+                   AND n.expiry_reminder_days IS NOT NULL
+                   AND n.expires_at > now()
+                   AND n.expires_at - make_interval(days => n.expiry_reminder_days) <= now()
+                   AND n.published_at < n.expires_at - make_interval(days => n.expiry_reminder_days)
+                 ORDER BY n.expires_at
+                 LIMIT 20`,
+                [tenantId]
+            );
+            for (const n of expiring) {
+                const kind = n.notice_type === 'meeting' ? 'Meeting' : n.notice_type === 'event' ? 'Event' : n.notice_type === 'alert' ? 'Alert' : n.notice_type === 'announcement' ? 'Announcement' : 'Notice';
+                const title = `Reminder: ${kind.toLowerCase()} "${n.title.slice(0, 120)}" expires soon`;
+                const message = `This ${kind.toLowerCase()} expires on ${n.expires_label}. ${String(n.content ?? '').slice(0, 140)}`;
+                const priority = n.priority === 'urgent' ? 'urgent' : n.priority === 'high' ? 'high' : 'normal';
+                const metadata = { noticeId: n.notice_id, noticeType: n.notice_type, reminder: 'expiry' };
+                // The staff copy follows the notice's audience, as when it was published
+                await emitNotification({
+                    tenantId, branchId: n.branch_id, batchId: n.target_batch_id, module: 'notices', eventType: 'notice.expiring',
+                    title, message, priority, entityType: 'notice', entityId: n.notice_id, link: '/dashboard/notices',
+                    targetAudience: n.target_audience || 'all', metadata,
+                    dedupeKey: `reminder:notice_expiry:${n.notice_id}:${n.expires_key}:staff`,
+                });
+                const parents = await guardianUserIdsForNotice(tenantId, n.notice_id).catch(() => []);
+                if (parents.length > 0) {
+                    await notifyGuardians({
+                        tenantId, userIds: parents, page: 'notices', module: 'notices', eventType: 'notice.expiring.parent',
+                        title, message, priority, entityType: 'notice', entityId: n.notice_id, metadata,
+                        dedupeKey: `reminder:notice_expiry:${n.notice_id}:${n.expires_key}:parents`,
+                    });
+                }
+            }
+        } catch (err) {
+            // expiry_reminder_days does not exist before migration 041
+            if ((err as { code?: string }).code !== '42703') console.error('[Notifications] notice expiry reminders failed:', err);
+        }
+
         // 7. Selected Welcome Kits Pending Issue
         try {
             const pendingKits = await query<{
@@ -639,6 +702,37 @@ export async function syncScheduledReminders(tenantId: string, force = false): P
         } catch {
             // welcome_kit_* columns might not exist yet if students route hasn't created them
         }
+
+        // 8. Memberships that ran out (an active membership past its end date) or end within 7 days: once each per end
+        //    date, so a renewal (new end date) can warn again
+        try {
+            const memberships = await query<{ membership_id: string; plan_name: string; end_date: string; student_name: string; branch_id: string | null; expired: boolean }>(
+                `SELECT m.membership_id, m.plan_name, m.end_date::text AS end_date, concat_ws(' ', s.first_name, s.last_name) AS student_name,
+                        s.branch_id, m.end_date < CURRENT_DATE AS expired
+                 FROM activities.memberships m JOIN academics.students s ON s.student_id = m.student_id
+                 WHERE m.tenant_id = $1 AND m.status = 'active'
+                   AND m.end_date BETWEEN CURRENT_DATE - 30 AND CURRENT_DATE + 7
+                 ORDER BY m.end_date LIMIT 50`,
+                [tenantId]
+            );
+            for (const m of memberships) {
+                const end = new Date(`${m.end_date}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+                await emitNotification({
+                    tenantId, branchId: m.branch_id, module: 'memberships',
+                    eventType: m.expired ? 'membership.expired' : 'membership.expiring',
+                    title: m.expired ? 'Membership expired' : 'Membership ending soon',
+                    message: m.expired
+                        ? `${m.student_name}'s "${m.plan_name}" membership expired on ${end}. Renew it to keep access.`
+                        : `${m.student_name}'s "${m.plan_name}" membership ends on ${end}.`,
+                    priority: m.expired ? 'high' : 'normal',
+                    entityType: 'membership', entityId: m.membership_id,
+                    link: `/dashboard/memberships?focus=${m.membership_id}`,
+                    dedupeKey: `reminder:membership_${m.expired ? 'expired' : 'expiring'}:${m.membership_id}:${m.end_date}`,
+                });
+            }
+        } catch (err) {
+            console.error('[Notifications] membership expiry reminders failed:', err);
+        }
     } catch (err) {
         console.error('[Notifications] syncScheduledReminders failed:', err);
     }
@@ -649,6 +743,7 @@ export async function listUserNotifications(params: {
     userId: string;
     page?: number;
     limit?: number;
+    /** One module, or several separated by commas (a page's own notifications); 'all' or empty for every module */
     module?: string | null;
     unreadOnly?: boolean;
 }) {
@@ -659,9 +754,10 @@ export async function listUserNotifications(params: {
     const where: string[] = ['nr.tenant_id = $1', 'nr.user_id = $2'];
     const args: unknown[] = [params.tenantId, params.userId];
 
-    if (params.module && params.module !== 'all') {
-        args.push(params.module);
-        where.push(`n.module = $${args.length}`);
+    const modules = (params.module ?? '').split(',').map(m => m.trim()).filter(m => m && m !== 'all');
+    if (modules.length > 0) {
+        args.push(modules);
+        where.push(`n.module = ANY($${args.length}::text[])`);
     }
     if (params.unreadOnly) {
         where.push('nr.is_read = FALSE');
@@ -677,11 +773,13 @@ export async function listUserNotifications(params: {
         args
     );
 
-    const [unreadRow] = await query<{ unread_count: number }>(
-        `SELECT COUNT(*)::int AS unread_count
-         FROM engagement.notification_recipients
-         WHERE tenant_id = $1 AND user_id = $2 AND is_read = FALSE`,
-        [params.tenantId, params.userId]
+    // Unread count of the same modules (the page bell's badge); totalUnread is every module
+    const [unreadRow] = await query<{ unread_count: number; total_unread: number }>(
+        `SELECT COUNT(*) FILTER (WHERE $3::text[] IS NULL OR n.module = ANY($3::text[]))::int AS unread_count, COUNT(*)::int AS total_unread
+         FROM engagement.notification_recipients nr
+         JOIN engagement.notifications n ON n.notification_id = nr.notification_id
+         WHERE nr.tenant_id = $1 AND nr.user_id = $2 AND nr.is_read = FALSE`,
+        [params.tenantId, params.userId, modules.length > 0 ? modules : null]
     );
 
     const rows = await query<{
@@ -737,6 +835,7 @@ export async function listUserNotifications(params: {
         items,
         total,
         unreadCount: unreadRow?.unread_count ?? 0,
+        totalUnread: unreadRow?.total_unread ?? 0,
         page,
         limit,
         totalPages: Math.max(1, Math.ceil(total / limit)),
@@ -759,21 +858,27 @@ export async function markNotificationRead(tenantId: string, userId: string, not
     return { unreadCount: unreadRow?.unread_count ?? 0 };
 }
 
-export async function markAllNotificationsRead(tenantId: string, userId: string) {
+/** Marks every unread notification read, or only those of the given modules (a page bell's "Mark all as read"). */
+export async function markAllNotificationsRead(tenantId: string, userId: string, modules: string[] = []) {
     await query(
-        `UPDATE engagement.notification_recipients
-         SET is_read = TRUE, read_at = COALESCE(read_at, clock_timestamp())
-         WHERE tenant_id = $1 AND user_id = $2 AND is_read = FALSE`,
-        [tenantId, userId]
+        `UPDATE engagement.notification_recipients nr
+         SET is_read = TRUE, read_at = COALESCE(nr.read_at, clock_timestamp())
+         FROM engagement.notifications n
+         WHERE n.notification_id = nr.notification_id AND nr.tenant_id = $1 AND nr.user_id = $2 AND nr.is_read = FALSE
+           AND ($3::text[] IS NULL OR n.module = ANY($3::text[]))`,
+        [tenantId, userId, modules.length > 0 ? modules : null]
     );
-    return { unreadCount: 0 };
+    const [left] = await query<{ n: number }>(
+        `SELECT COUNT(*)::int AS n FROM engagement.notification_recipients WHERE tenant_id = $1 AND user_id = $2 AND is_read = FALSE`, [tenantId, userId]);
+    return { unreadCount: 0, totalUnread: left?.n ?? 0 };
 }
 
 // ───────────────────────────── Parent (guardian) portal notifications ─────────────────────────────
 // Staff notifications above never reach guardians. These helpers address parents explicitly, with links into
 // the parent portal (/portal?page=…), so both panels show the same event to the right people.
 
-export type PortalPage = 'overview' | 'attendance' | 'fees' | 'results' | 'notices' | 'achievements' | 'advisory' | 'activities';
+export type PortalPage = 'overview' | 'attendance' | 'fees' | 'results' | 'notices' | 'achievements' | 'advisory' | 'activities'
+    | 'matches' | 'tournaments' | 'membership' | 'progress' | 'equipment';
 
 /** Portal sign-ins of the guardians (parents) of the given students. */
 export async function guardianUserIdsForStudents(tenantId: string, studentIds: string[]): Promise<string[]> {
@@ -794,7 +899,7 @@ export async function guardianUserIdsForNotice(tenantId: string, noticeId: strin
         `SELECT DISTINCT g.user_id
          FROM engagement.notices n
          JOIN academics.guardians g ON g.tenant_id = n.tenant_id AND g.user_id IS NOT NULL
-         WHERE n.tenant_id = $1 AND n.notice_id = $2 AND n.status = 'published'
+         WHERE n.tenant_id = $1 AND n.notice_id = $2 AND (n.status = 'published' OR (n.status = 'scheduled' AND n.published_at <= now()))
            AND EXISTS (SELECT 1 FROM academics.student_guardian_links gl0 WHERE gl0.guardian_id = g.guardian_id)
            AND (
                n.target_audience IN ('all', 'guardians')
@@ -835,7 +940,9 @@ export async function notifyGuardians(input: Omit<EmitNotificationInput, 'recipi
         const staffIds = new Set(staff.map(r => r.user_id));
         const recipients = candidates.filter(id => !staffIds.has(id));
         if (recipients.length === 0) return null;
-        return await emitNotification({ ...rest, link: `/portal?page=${page}`, recipientUserIds: recipients });
+        // The record the notification is about is in the link, so the portal can open and highlight that one item
+        const focus = rest.entityId ? `&focus=${encodeURIComponent(String(rest.entityId))}` : '';
+        return await emitNotification({ ...rest, link: `/portal?page=${page}${focus}`, recipientUserIds: recipients });
     } catch (err) {
         console.error('[Notifications] notifyGuardians failed:', err);
         return null;

@@ -20,6 +20,21 @@ import {
  * Attendance Log, Daily Roll Call, Student & Staff Attendance API
  * Traceability: TDD Section 10.4, PLT-006
  */
+/** A real calendar date in YYYY-MM-DD (2026-02-31 is refused here instead of by the database, QA BUG-S-13) */
+function realDate(s: string) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const d = new Date(`${s}T00:00:00Z`);
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+/** A from–to range for the weekly views: real dates, in order, at most 62 days (QA BUG-A-15) */
+function rangeProblem(from: string, to: string): string | null {
+    if (!realDate(from) || !realDate(to)) return 'from and to must be real dates (YYYY-MM-DD).';
+    const span = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000;
+    if (span < 0) return 'The end date must be on or after the start date.';
+    if (span > 61) return 'Choose a range of up to 62 days.';
+    return null;
+}
+
 export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
@@ -37,6 +52,38 @@ export async function GET(req: NextRequest) {
     const month = params.get('month');
     const userId = params.get('userId');
 
+    // The signed-in staff member's own attendance (My Attendance): any staff role, only their own records, at most 62 days
+    if (mode === 'my') {
+        try {
+            if (!from || !to || !realDate(from) || !realDate(to)) return problem(context, req, 400, 'Validation Error', 'from and to must be real dates (YYYY-MM-DD).');
+            const span = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000;
+            if (!(span >= 0 && span <= 61)) return problem(context, req, 400, 'Validation Error', 'Choose a range of up to 62 days, ending on or after its start.');
+            await ensureAttendanceSchema();
+            const rows = await query<{ session_date: string; status: string; check_in_time: string | null; check_out_time: string | null; remarks: string | null; marked_by: string | null }>(
+                `SELECT sar.session_date::text AS session_date, sar.status, to_char(sar.check_in_time, 'HH24:MI') AS check_in_time,
+                        to_char(sar.check_out_time, 'HH24:MI') AS check_out_time, sar.remarks, u.full_name AS marked_by
+                 FROM tenant.staff_attendance_records sar LEFT JOIN identity_app.users u ON u.user_id = sar.recorded_by_actor_id
+                 WHERE sar.tenant_id = $1 AND sar.user_id = $2 AND sar.session_date BETWEEN $3::date AND $4::date
+                 ORDER BY sar.session_date`,
+                [context.tenantId, context.actorId, from, to]);
+            const byDate = new Map(rows.map(r => [r.session_date, r]));
+            const days: Array<{ date: string; status: string | null; checkIn: string | null; checkOut: string | null; remarks: string | null; markedBy: string | null }> = [];
+            for (let i = 0; i <= span; i++) {
+                const d = new Date(Date.parse(`${from}T00:00:00Z`) + i * 86_400_000).toISOString().slice(0, 10);
+                const r = byDate.get(d);
+                days.push({ date: d, status: r?.status ?? null, checkIn: r?.check_in_time ?? null, checkOut: r?.check_out_time ?? null, remarks: r?.remarks ?? null, markedBy: r?.marked_by ?? null });
+            }
+            const count = (s: string) => rows.filter(r => r.status === s).length;
+            const summary = { present: count('present'), late: count('late'), halfDay: count('half_day'), onLeave: count('on_leave'), excused: count('excused'), absent: count('absent'), marked: rows.length };
+            // Present and late count as a full day, half day as half; leave and excused days are left out of the rate
+            const counted = summary.present + summary.late + summary.halfDay + summary.absent;
+            const rate = counted > 0 ? Math.round(((summary.present + summary.late + summary.halfDay * 0.5) / counted) * 100) : null;
+            return ok(context, { from, to, days, summary: { ...summary, attendanceRate: rate } });
+        } catch (err) {
+            return fail(err, context, req);
+        }
+    }
+
     if (mode === 'student-daily' && date) {
         try {
             return ok(context, await getStudentDaily(context, { date, branchId, courseId, batchId, subjectId }));
@@ -46,6 +93,8 @@ export async function GET(req: NextRequest) {
     }
 
     if (mode === 'student-weekly' && from && to) {
+        const bad = rangeProblem(from, to);
+        if (bad) return problem(context, req, 400, 'Validation Error', bad);
         try {
             return ok(context, await getStudentWeekly(context, { from, to, branchId, courseId, batchId, subjectId }));
         } catch (err) {
@@ -63,8 +112,8 @@ export async function GET(req: NextRequest) {
     }
 
     if (mode === 'staff-daily' && date) {
-        if (context.actorRole === 'Instructor') {
-            return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance.');
+        if (context.actorRole === 'Instructor' || context.actorRole === 'Staff') {
+            return problem(context, req, 403, 'Forbidden', 'Teachers and front-desk staff cannot access staff attendance.');
         }
         try {
             return ok(context, await getStaffDaily(context, { date, branchId }));
@@ -74,8 +123,10 @@ export async function GET(req: NextRequest) {
     }
 
     if (mode === 'staff-weekly' && from && to) {
-        if (context.actorRole === 'Instructor') {
-            return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance.');
+        const bad = rangeProblem(from, to);
+        if (bad) return problem(context, req, 400, 'Validation Error', bad);
+        if (context.actorRole === 'Instructor' || context.actorRole === 'Staff') {
+            return problem(context, req, 403, 'Forbidden', 'Teachers and front-desk staff cannot access staff attendance.');
         }
         try {
             return ok(context, await getStaffWeekly(context, { from, to, branchId }));
@@ -85,8 +136,8 @@ export async function GET(req: NextRequest) {
     }
 
     if (mode === 'staff-monthly' && month) {
-        if (context.actorRole === 'Instructor') {
-            return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance.');
+        if (context.actorRole === 'Instructor' || context.actorRole === 'Staff') {
+            return problem(context, req, 403, 'Forbidden', 'Teachers and front-desk staff cannot access staff attendance.');
         }
         try {
             return ok(context, await getStaffMonthly(context, { month, branchId, userId }));
@@ -99,7 +150,7 @@ export async function GET(req: NextRequest) {
         const entityType = params.get('entityType') === 'staff' ? 'staff' : 'student';
         const entityId = params.get('entityId');
         if (!entityId) return problem(context, req, 400, 'Validation Error', 'entityId is required.');
-        if (entityType === 'staff' && context.actorRole === 'Instructor') {
+        if (entityType === 'staff' && (context.actorRole === 'Instructor' || context.actorRole === 'Staff')) {
             return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance audit logs.');
         }
         try {
@@ -112,8 +163,8 @@ export async function GET(req: NextRequest) {
 
     // Case 0: Staff Attendance Roll Call by branch and session date
     if (type === 'staff' && date) {
-        if (context.actorRole === 'Instructor') {
-            return problem(context, req, 403, 'Forbidden', 'Instructors cannot access staff attendance.');
+        if (context.actorRole === 'Instructor' || context.actorRole === 'Staff') {
+            return problem(context, req, 403, 'Forbidden', 'Teachers and front-desk staff cannot access staff attendance.');
         }
         try {
             // tenant.staff_attendance_records comes from migration 034
@@ -219,6 +270,11 @@ export async function GET(req: NextRequest) {
             if (!(await batchInScope(context, batchId))) return problem(context, req, 403, 'Forbidden', 'This batch is not available to you.');
             const data = await callFn<{ students: Array<{ studentId: string }> }>('academics.fn_attendance_daily_get',
                 context.tenantId, batchId, date);
+            // Withdrawn students leave the roll call even when an old enrollment is still open (QA retest #13)
+            const withdrawn = new Set((await query<{ student_id: string }>(
+                `SELECT student_id FROM academics.students WHERE tenant_id = $1 AND status = 'withdrawn' AND student_id = ANY($2::uuid[])`,
+                [context.tenantId, data.students.map(s => s.studentId)])).map(r => r.student_id));
+            data.students = data.students.filter(s => !withdrawn.has(s.studentId));
             // Counts behind the overall rate (all batches): a student with no record has no rate, not 100%
             const counts = await query<{ student_id: string; marked: number; attended: number }>(
                 `SELECT student_id, COUNT(*)::int AS marked, COUNT(*) FILTER (WHERE status IN ('present', 'late'))::int AS attended
@@ -260,11 +316,18 @@ export async function POST(req: NextRequest) {
 
         // Staff attendance bulk/individual mark
         if (type === 'staff') {
-            if (context.actorRole === 'Instructor') {
-                return problem(context, req, 403, 'Forbidden', 'Instructors cannot mark staff attendance.');
+            if (context.actorRole === 'Instructor' || context.actorRole === 'Staff') {
+                return problem(context, req, 403, 'Forbidden', 'Teachers and front-desk staff cannot mark staff attendance.');
             }
             if (!sessionDate || !Array.isArray(records)) {
                 return problem(context, req, 400, 'Validation Error', 'sessionDate and records array are required for staff attendance.');
+            }
+            // Nobody but an academy administrator marks their own attendance or an administrator's (QA BUG-S-05/R-11)
+            if (context.actorRole !== 'TenantAdmin' && !context.isPlatformAdmin) {
+                const ids = records.map((r: { userId?: unknown }) => String(r?.userId ?? '')).filter(Boolean);
+                if (ids.includes(context.actorId)) return problem(context, req, 403, 'Forbidden', 'You cannot mark your own attendance.');
+                const [admin] = await query<{ found: number }>(`SELECT 1 AS found FROM tenant.memberships WHERE tenant_id = $1 AND role = 'TenantAdmin' AND user_id::text = ANY($2::text[]) LIMIT 1`, [context.tenantId, ids]);
+                if (admin) return problem(context, req, 403, 'Forbidden', 'Only an academy administrator can mark an administrator\'s attendance.');
             }
             return ok(context, await saveStaffAttendance(context, { sessionDate, records }));
         }

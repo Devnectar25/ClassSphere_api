@@ -257,9 +257,8 @@ test('Digital Student ID Card lifecycle across 3 academies', async () => {
 
     // 6. Multi-academy tenant isolation
     assert.ok(listA.cards.every((c: Json) => c.tenantId === acadA.tenantId));
-    assert.equal((await call(idCardsApi.GET, `id-cards?studentId=${createdB1.studentId}`, 'GET', adminA)).status, 200);
-    const crossList = await must(await call(idCardsApi.GET, `id-cards?studentId=${createdB1.studentId}`, 'GET', adminA));
-    assert.equal(crossList.cards.length, 0);
+    // Another academy's student is not found at all (QA BUG-P-01 made the scope check tenant-aware for admins too)
+    assert.equal((await call(idCardsApi.GET, `id-cards?studentId=${createdB1.studentId}`, 'GET', adminA)).status, 404);
 
     // 7. QR verification + Replacement invalidates old token + Suspension/Revocation
     const verifyOk = await must(await call(verifyApi.GET, `id-cards/verify?token=${encodeURIComponent(cardA1.verificationToken)}`, 'GET', null));

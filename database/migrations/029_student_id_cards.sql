@@ -26,8 +26,7 @@ CREATE TABLE IF NOT EXISTS academics.student_id_cards (
 CREATE INDEX IF NOT EXISTS idx_student_id_cards_tenant_student
     ON academics.student_id_cards (tenant_id, student_id, created_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_student_id_cards_token
-    ON academics.student_id_cards (verification_token);
+-- (a UNIQUE constraint already indexes this column: migration 039 dropped the duplicate index)
 
 CREATE INDEX IF NOT EXISTS idx_student_id_cards_tenant_status
     ON academics.student_id_cards (tenant_id, status);

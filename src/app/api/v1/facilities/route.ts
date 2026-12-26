@@ -8,10 +8,11 @@ async function batchInBranch(tenantId: string, batchId: string, branchId: string
     return Boolean(row);
 }
 import { authorize } from '@/lib/api/context';
+import { notifyBooking, notifyFacility } from '@/lib/notifications/activity';
 import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { requireStudentInScope, batchInScope } from '@/lib/api/scope';
-import { branchForWrite, requireRecordInScope } from '@/lib/activities/scope';
+import { branchForWrite, readObject, requireRecordInScope } from '@/lib/activities/scope';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -30,7 +31,9 @@ export async function GET(req: NextRequest) {
         if (date && !DATE.test(date)) return problem(context, req, 400, 'Validation Error', 'date must be YYYY-MM-DD.');
         // A real calendar date (2026-02-30 → friendly 400, QA S-004); default: the academy's today, not UTC
         const day = date ? v.date(date, 'date') : await academyToday({ query }, context.tenantId);
-        return ok(context, await callFn('activities.fn_facility_list', context.tenantId, context.branchId, day));
+        const rows = await callFn<Array<{ branchId: string | null }>>('activities.fn_facility_list', context.tenantId, context.branchId, day);
+        // Academy-wide facilities are booked by users of all branches only (requireRecordInScope); the screen hides Book for the others
+        return ok(context, rows.map(f => ({ ...f, canEdit: !(context.restrictedBranchId && !f.branchId) })));
     } catch (err) {
         return fail(err, context, req);
     }
@@ -40,9 +43,10 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'attendance.write');
     if (context instanceof Response) return context;
     try {
-        const body = await req.json();
+        const body = await readObject(req);
         if (body?.action === 'book') {
             await requireRecordInScope(context, 'facility', body.facilityId);
+            v.uuid(body.batchId, 'Training session', { optional: true });
             if (typeof body.studentId === 'string' && body.studentId) await requireStudentInScope(context, body.studentId);
             // The training session must be one this user may work with: own branch and, for Staff, assigned (QA S-015)
             if (typeof body.batchId === 'string' && body.batchId && !(await batchInScope(context, body.batchId))) {
@@ -50,13 +54,17 @@ export async function POST(req: NextRequest) {
                     ? 'This training session belongs to another branch.'
                     : 'This training session is not assigned to you.');
             }
-            return ok(context, await callFn('activities.fn_booking_create', context.tenantId, context.actorId, body), 201);
+            const booking = await callFn<{ bookingId: string }>('activities.fn_booking_create', context.tenantId, context.actorId, body);
+            await notifyBooking(context, booking.bookingId, 'created');
+            return ok(context, booking, 201);
         }
         if (!context.isPlatformAdmin && !can(context.actorRole, 'branches.write')) {
             return problem(context, req, 403, 'Forbidden', 'Only academy administrators can add facilities.');
         }
         const payload = { ...body, facilityId: null, branchId: branchForWrite(context, body?.branchId) };
-        return ok(context, await callFn('activities.fn_facility_save', context.tenantId, context.actorId, payload), 201);
+        const facility = await callFn<{ facilityId: string }>('activities.fn_facility_save', context.tenantId, context.actorId, payload);
+        await notifyFacility(context, facility.facilityId, 'added');
+        return ok(context, facility, 201);
     } catch (err) {
         return fail(err, context, req);
     }
@@ -66,17 +74,25 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'attendance.write');
     if (context instanceof Response) return context;
     try {
-        const body = await req.json();
+        const body = await readObject(req);
         if (body?.action === 'cancel-booking') {
             await requireRecordInScope(context, 'booking', body.bookingId);
-            return ok(context, await callFn('activities.fn_booking_cancel', context.tenantId, context.actorId, body.bookingId));
+            const cancelled = await callFn('activities.fn_booking_cancel', context.tenantId, context.actorId, body.bookingId);
+            await notifyBooking(context, body.bookingId, 'cancelled');
+            return ok(context, cancelled);
         }
         if (!context.isPlatformAdmin && !can(context.actorRole, 'branches.write')) {
             return problem(context, req, 403, 'Forbidden', 'Only academy administrators can change facilities.');
         }
         await requireRecordInScope(context, 'facility', body?.facilityId);
-        const payload = { ...body, branchId: branchForWrite(context, body.branchId) };
-        return ok(context, await callFn('activities.fn_facility_save', context.tenantId, context.actorId, payload));
+        const [saved] = await query<Record<string, unknown>>(
+            `SELECT name, facility_type AS "facilityType", capacity, hourly_rate::text AS "hourlyRate", to_char(open_time, 'HH24:MI') AS "openTime",
+                    to_char(close_time, 'HH24:MI') AS "closeTime", is_active AS "isActive" FROM activities.facilities WHERE facility_id = $1`, [body.facilityId]);
+        const payload: Record<string, unknown> = { ...saved, ...body };
+        if (context.restrictedBranchId || 'branchId' in body) payload.branchId = branchForWrite(context, body.branchId);
+        const facility = await callFn('activities.fn_facility_save', context.tenantId, context.actorId, payload);
+        await notifyFacility(context, body.facilityId, 'updated');
+        return ok(context, facility);
     } catch (err) {
         return fail(err, context, req);
     }
