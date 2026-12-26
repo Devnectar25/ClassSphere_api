@@ -706,6 +706,10 @@ export async function postCoursePayment(tx: Queryable, params: ProcessPaymentPar
     const paidOn = params.paymentDate ? new Date(params.paymentDate) : new Date();
     if (Number.isNaN(paidOn.getTime())) throw billingError('invalid', 'Payment date is not valid.');
     if (paidOn.getTime() > Date.now() + 86400000) throw billingError('invalid', 'Payment date cannot be in the future.');
+    // Back-dating is for late paperwork, not for rewriting old periods
+    if (paidOn.getTime() < Date.now() - 367 * 86400000) throw billingError('invalid', 'Payment date cannot be more than a year ago.');
+    // Refused rather than cut: a shortened cheque or UTR number would no longer match the bank's record
+    if ((params.paymentReference || params.gatewayPaymentId || '').length > 100) throw billingError('invalid', 'Payment reference must be 100 characters or fewer.');
 
     await lockStudent(tx, tenantId, studentId);
 
@@ -738,7 +742,7 @@ export async function postCoursePayment(tx: Queryable, params: ProcessPaymentPar
             `INSERT INTO billing.payments (tenant_id, invoice_id, student_id, payment_reference, amount, payment_method, status, receipt_number,
                  gateway_order_id, gateway_payment_id, idempotency_key, recorded_by_actor_id, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, 'posted', $7, $8, $9, $10, $11, $12) RETURNING payment_id`,
-            [tenantId, inv.invoice_id, studentId, reference.slice(0, 100), value, paymentMethod, receiptNumber, params.gatewayOrderId || null,
+            [tenantId, inv.invoice_id, studentId, reference, value, paymentMethod, receiptNumber, params.gatewayOrderId || null,
                 params.gatewayPaymentId || null, key ? `${key}-${receipts.length}` : null, params.recordedByActorId, paidOn.toISOString()]);
         await writeAudit(tx, {
             tenantId, actorId: params.recordedByActorId, action: 'billing.payment_posted', entityType: 'payment', entityId: row.payment_id,
@@ -811,6 +815,15 @@ export async function declareManualPayment(params: {
         if (key) {
             const existing = await receiptsWhere(tx, tenantId, 'p.idempotency_key LIKE $2', `${key}-%`);
             if (existing.length > 0) return { success: true, pendingVerification: true, receipts: existing, message: 'This payment was already submitted for verification.' };
+        }
+        // One bank transfer is one payment: a reference (UTR) already declared or settled in this academy cannot be
+        // declared again, or verifying both would credit the same money twice (QA F7-04). Rejected ones may be retried.
+        const reference = params.paymentReference?.trim();
+        if (reference) {
+            const [used] = await tx.query(
+                `SELECT 1 FROM billing.payments WHERE tenant_id = $1 AND lower(btrim(payment_reference)) = lower($2) AND status <> 'rejected' LIMIT 1`,
+                [tenantId, reference]);
+            if (used) throw billingError('conflict', `The bank reference ${reference} has already been submitted. Each transfer can be declared only once.`);
         }
         const scope = await resolvePaymentScope(tx, params);
         const pending = await tx.query<{ invoice_id: string; amount: string }>(

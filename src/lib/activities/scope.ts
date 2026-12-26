@@ -1,6 +1,7 @@
 import { callFn, query } from '@/lib/db/db';
 import type { RequestContext } from '@/lib/api/context';
 import { requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
+import { UUID, invalid } from '@/lib/api/validate';
 
 /**
  * Branch rules for the category modules (memberships, teams, events, facilities, assessments, inventory).
@@ -8,7 +9,19 @@ import { requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
  * (no branch) are left to users who are not branch-scoped.
  */
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** The JSON object of a request; anything else (null, a list, a number) is a clear 400. */
+export async function readObject(req: Request) {
+    const body = await req.json();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) invalid('The request must be a JSON object.');
+    return body as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+}
+
+/** The entries of a roster or entry list: each must be an object with a valid student id. */
+export function checkEntries(list: unknown[], label: string) {
+    for (const e of list) {
+        if (!e || typeof e !== 'object' || !UUID.test(String((e as { studentId?: unknown }).studentId))) invalid(`Each ${label} needs a valid student.`);
+    }
+}
 
 function scopeError(message: string) {
     return Object.assign(new Error(message), { code: '42501' });

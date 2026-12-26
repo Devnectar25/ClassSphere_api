@@ -6,10 +6,15 @@ import { requireStudentInScope, staffScope, studentIdsInScope } from '@/lib/api/
 import {
     ensureStudentIdCard,
     listStudentIdCards,
+    parseAcademicSession,
     updateIdCardStatus,
     type StudentIdCardRecord,
 } from '@/lib/academics/id-cards';
 import { emitNotification } from '@/lib/notifications/service';
+import * as v from '@/lib/api/validate';
+
+// status_reason is TEXT; a note longer than this is not a reason
+const REASON_MAX = 250;
 
 /**
  * Digital Student ID Card Management API
@@ -85,7 +90,7 @@ export async function POST(req: NextRequest) {
             const branchId = context.restrictedBranchId ?? (body.branchId && body.branchId !== 'all' ? String(body.branchId) : null);
             const courseId = body.courseId && body.courseId !== 'all' ? String(body.courseId) : null;
             const batchId = body.batchId && body.batchId !== 'all' ? String(body.batchId) : null;
-            const academicSession = body.academicSession ? String(body.academicSession).trim() : undefined;
+            const academicSession = parseAcademicSession(body.academicSession);
 
             const scope = await staffScope(context);
             const allowedSet = await studentIdsInScope(context);
@@ -207,18 +212,21 @@ export async function POST(req: NextRequest) {
             }, 201);
         }
 
-        const studentId = String(body.studentId ?? '').trim();
-        if (!studentId) {
-            return problem(context, req, 400, 'Validation Error', 'studentId is required.');
-        }
+        const studentId = v.uuid(body.studentId, 'Student') as string;
         await requireStudentInScope(context, studentId);
 
         const mode = action === 'replace' ? 'replace' : 'manual';
+        const reason = v.text(body.reason, 'Reason', { max: REASON_MAX, optional: true }) ?? undefined;
+        const customExpiryDate = v.date(body.expiryDate, 'Expiry date', { optional: true }) ?? undefined;
+        // A card that expires today or earlier would be issued already expired
+        if (customExpiryDate && customExpiryDate <= v.todayIn()) {
+            return problem(context, req, 400, 'Validation Error', 'Expiry date must be after today.');
+        }
         const res = await ensureStudentIdCard(context.tenantId, studentId, context.actorId, {
             mode,
-            reason: body.reason ? String(body.reason).trim() : undefined,
-            customExpiryDate: body.expiryDate ? String(body.expiryDate).trim() : undefined,
-            academicSession: body.academicSession ? String(body.academicSession).trim() : undefined,
+            reason,
+            customExpiryDate,
+            academicSession: parseAcademicSession(body.academicSession),
         });
 
         if (!res.card) {
@@ -253,13 +261,12 @@ export async function PATCH(req: NextRequest) {
 
     try {
         const body = await req.json();
-        const cardId = String(body.cardId ?? '').trim();
         const status = String(body.status ?? '').trim() as 'active' | 'suspended' | 'revoked' | 'expired';
-        const reason = body.reason ? String(body.reason).trim() : undefined;
-
-        if (!cardId || !['active', 'suspended', 'revoked', 'expired'].includes(status)) {
+        if (!String(body.cardId ?? '').trim() || !['active', 'suspended', 'revoked', 'expired'].includes(status)) {
             return problem(context, req, 400, 'Validation Error', 'cardId and a valid status (active, suspended, revoked, expired) are required.');
         }
+        const cardId = v.uuid(body.cardId, 'ID card') as string;
+        const reason = v.text(body.reason, 'Reason', { max: REASON_MAX, optional: true }) ?? undefined;
 
         const existing = await listStudentIdCards(context.tenantId, { cardId });
         if (existing.length === 0) {

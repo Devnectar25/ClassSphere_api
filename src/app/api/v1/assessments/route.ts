@@ -1,10 +1,11 @@
 import { NextRequest } from 'next/server';
 import { notifyGuardians } from '@/lib/notifications/service';
-import { callFn } from '@/lib/db/db';
+import { notifyAssessment, readAssessment } from '@/lib/notifications/activity';
+import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
-import { requireRecordInScope } from '@/lib/activities/scope';
+import { readObject, requireRecordInScope } from '@/lib/activities/scope';
 
 const KINDS = ['skill', 'belt-grading', 'grade-exam', 'practice', 'video', 'portfolio'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -26,7 +27,23 @@ export async function GET(req: NextRequest) {
         if (studentId && !UUID.test(studentId)) return problem(context, req, 400, 'Validation Error', 'studentId is not a valid id.');
         const rows = await callFn<Array<{ studentId: string }>>('activities.fn_assessment_list', context.tenantId, context.branchId, kind || null, studentId || null);
         const students = await studentIdsInScope(context);
-        return ok(context, students ? rows.filter(r => students.has(r.studentId)) : rows);
+        const visible = students ? rows.filter(r => students.has(r.studentId)) : rows;
+        // For the page's branch / batch filters: each student's home branch, current batches and those batches' branches
+        const ids = [...new Set(visible.map(r => r.studentId))];
+        const places = ids.length === 0 ? [] : await query<{ student_id: string; branch_id: string | null; batch_ids: string[]; batch_branch_ids: string[] }>(
+            `SELECT s.student_id, s.branch_id,
+                    COALESCE(array_agg(DISTINCT e.batch_id) FILTER (WHERE e.batch_id IS NOT NULL), '{}') AS batch_ids,
+                    COALESCE(array_agg(DISTINCT b.branch_id) FILTER (WHERE b.branch_id IS NOT NULL), '{}') AS batch_branch_ids
+             FROM academics.students s
+             LEFT JOIN academics.enrollments e ON e.student_id = s.student_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
+             LEFT JOIN academics.batches b ON b.batch_id = e.batch_id
+             WHERE s.tenant_id = $1 AND s.student_id = ANY($2::uuid[])
+             GROUP BY s.student_id, s.branch_id`, [context.tenantId, ids]);
+        const placeOf = new Map(places.map(p => [p.student_id, p]));
+        return ok(context, visible.map(r => {
+            const p = placeOf.get(r.studentId);
+            return { ...r, branchId: p?.branch_id ?? null, batchIds: p?.batch_ids ?? [], branchIds: [...new Set([p?.branch_id, ...(p?.batch_branch_ids ?? [])].filter(Boolean))] };
+        }));
     } catch (err) {
         return fail(err, context, req);
     }
@@ -36,12 +53,13 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'tests.write');
     if (context instanceof Response) return context;
     try {
-        const body = await req.json();
+        const body = await readObject(req);
         if (!body?.studentId) return problem(context, req, 400, 'Validation Error', 'Choose a student.');
         await requireStudentInScope(context, body.studentId);
-        const result = await callFn('activities.fn_assessment_save', context.tenantId, context.actorId, { ...body, assessmentId: null });
+        const result = await callFn<{ assessmentId: string }>('activities.fn_assessment_save', context.tenantId, context.actorId, { ...body, assessmentId: null });
+        await notifyAssessment(context, result.assessmentId, 'completed');
         await notifyGuardians({
-            tenantId: context.tenantId, studentIds: [String(body.studentId)], page: 'activities', module: 'tests',
+            tenantId: context.tenantId, studentIds: [String(body.studentId)], page: 'progress', module: 'tests',
             eventType: 'assessment.added.parent', title: 'New skill report',
             message: 'A new skill assessment for your child is available.', entityType: 'assessment', createdBy: context.actorId,
         });
@@ -55,9 +73,15 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'tests.write');
     if (context instanceof Response) return context;
     try {
-        const body = await req.json();
+        const body = await readObject(req);
         await requireRecordInScope(context, 'assessment', body?.assessmentId);
-        return ok(context, await callFn('activities.fn_assessment_save', context.tenantId, context.actorId, body));
+        const before = await readAssessment(context.tenantId, body.assessmentId);
+        const saved = await callFn('activities.fn_assessment_save', context.tenantId, context.actorId, body);
+        const after = await readAssessment(context.tenantId, body.assessmentId);
+        // A pass/fail decided now is the result being published; anything else is an edit
+        const published = after && after.result !== 'pending' && before?.result !== after.result;
+        await notifyAssessment(context, body.assessmentId, published ? 'result' : 'updated', after);
+        return ok(context, saved);
     } catch (err) {
         return fail(err, context, req);
     }
@@ -69,7 +93,10 @@ export async function DELETE(req: NextRequest) {
     try {
         const id = req.nextUrl.searchParams.get('assessmentId');
         await requireRecordInScope(context, 'assessment', id);
-        return ok(context, await callFn('activities.fn_assessment_delete', context.tenantId, context.actorId, id));
+        const snapshot = await readAssessment(context.tenantId, id as string);
+        const deleted = await callFn('activities.fn_assessment_delete', context.tenantId, context.actorId, id);
+        await notifyAssessment(context, id as string, 'deleted', snapshot);
+        return ok(context, deleted);
     } catch (err) {
         return fail(err, context, req);
     }

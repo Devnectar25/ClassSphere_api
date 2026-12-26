@@ -5,6 +5,7 @@ import { ok, fail, problem } from '@/lib/api/respond';
 import { batchInScope, staffScope } from '@/lib/api/scope';
 import { billingError as ruleError, writeAudit } from '@/lib/billing/credit-ledger';
 import { emitNotification } from '@/lib/notifications/service';
+import { batchLabels } from '@/lib/notifications/activity';
 import * as v from '@/lib/api/validate';
 import { assertInstructorFitsBatch, eligibleInstructors, setBatchInstructor } from '@/lib/academics/instructor-assignment';
 import { can } from '@/lib/auth';
@@ -13,6 +14,7 @@ const MAX_CAPACITY = 1000;
 
 /** Weekly sessions as the stored functions expect them; times are checked here so bad input gets a clear 400. */
 function readSchedules(schedules: unknown[]) {
+    const seen = new Map<string, number>();
     return schedules.map((raw, i) => {
         const item = (raw ?? {}) as Record<string, unknown>;
         const n = i + 1;
@@ -20,6 +22,10 @@ function readSchedules(schedules: unknown[]) {
         const startTime = v.time(item.startTime, `Session ${n} start time`);
         const endTime = v.time(item.endTime, `Session ${n} end time`);
         if (endTime <= startTime) v.invalid(`Session ${n} must end after it starts.`);
+        // Two rows for the same day and start time would be the same session twice
+        const slot = `${weekday}-${startTime.slice(0, 5)}`;
+        if (seen.has(slot)) v.invalid(`Sessions ${seen.get(slot)} and ${n} are on the same day at the same start time.`);
+        seen.set(slot, n);
         const sessionType = v.text(item.sessionType, `Session ${n} type`, { max: 50, optional: true });
         return { ...item, weekday, startTime, endTime, sessionType };
     });
@@ -97,10 +103,12 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'courses.write');
     if (context instanceof Response) return context;
     try {
-        const { name, courseId, branchId, instructorUserId, room, capacity, status, startDate, endDate, schedules } = await req.json();
-        if (!name?.trim() || !courseId) {
+        const { name, courseId: rawCourseId, branchId, instructorUserId, room, capacity, status, startDate, endDate, schedules } = await req.json();
+        if (typeof name !== 'string' || !name.trim() || !rawCourseId) {
             return problem(context, req, 400, 'Validation Error', 'Batch name and course are required.');
         }
+        // A malformed id would otherwise reach PostgreSQL as an invalid uuid
+        const courseId = v.uuid(rawCourseId, 'Course') as string;
         const cleanName = v.requiredText(name, 'Batch name', { min: 2, max: 150 });
         const cleanCapacity = v.num(capacity, 'Capacity', { min: 1, max: MAX_CAPACITY, integer: true, optional: true }) ?? 25;
         const cleanStart = v.date(startDate, 'Start date', { optional: true });
@@ -138,6 +146,7 @@ export async function POST(req: NextRequest) {
         );
         // Linked through the shared helper, so the instructor's access and the batch always agree
         if (instructorId && result?.batchId) await setBatchInstructor(context.tenantId, result.batchId, instructorId, context.actorId);
+        const created = await batchLabels(context.tenantId, result?.batchId);
         await emitNotification({
             tenantId: context.tenantId,
             branchId: effectiveBranchId,
@@ -146,12 +155,14 @@ export async function POST(req: NextRequest) {
             instructorUserId: instructorUserId || null,
             module: 'batches',
             eventType: 'batch.created',
-            title: 'New Batch Created',
-            message: `Batch "${name.trim()}" has been created and scheduled.`,
+            title: 'New batch added',
+            message: created?.programName
+                ? `A new batch "${name.trim()}" has been added to the program "${created.programName}".${created.coachName ? ` Coach: ${created.coachName}.` : ''}`
+                : `A new batch "${name.trim()}" has been added.`,
             priority: 'normal',
             entityType: 'batch',
             entityId: result?.batchId ?? null,
-            link: '/dashboard/batches',
+            link: result?.batchId ? `/dashboard/batches?focus=${result.batchId}` : '/dashboard/batches',
             createdBy: context.actorId,
         });
         return ok(context, result, 201);
@@ -182,7 +193,7 @@ export async function PUT(req: NextRequest) {
             `SELECT branch_id, course_id, capacity, start_date::text, end_date::text, status, instructor_user_id FROM academics.batches WHERE tenant_id = $1 AND batch_id = $2`, [context.tenantId, batchId]);
         if (!current) return problem(context, req, 404, 'Not Found', 'Batch not found.');
         // Fields left out of the request keep their saved values (a partial update must not reset capacity or wipe the timetable)
-        const courseId = body.courseId || current.course_id;
+        const courseId = body.courseId ? v.uuid(body.courseId, 'Course') as string : current.course_id;
         const cleanName = v.requiredText(name, 'Batch name', { min: 2, max: 150 });
         const cleanCapacity = v.num(capacity, 'Capacity', { min: 1, max: MAX_CAPACITY, integer: true, optional: true }) ?? current.capacity;
         const cleanStart = startDate === undefined ? current.start_date : v.date(startDate, 'Start date', { optional: true });
@@ -231,6 +242,7 @@ export async function PUT(req: NextRequest) {
                 });
             });
         }
+        const updated = await batchLabels(context.tenantId, batchId);
         await emitNotification({
             tenantId: context.tenantId,
             branchId: newBranchId,
@@ -240,11 +252,11 @@ export async function PUT(req: NextRequest) {
             module: 'batches',
             eventType: 'batch.updated',
             title: 'Batch Updated',
-            message: `Batch "${name.trim()}" details or schedule were updated.`,
+            message: `Batch "${name.trim()}"${updated?.programName ? ` (${updated.programName})` : ''} details or schedule were updated.`,
             priority: 'low',
             entityType: 'batch',
             entityId: batchId,
-            link: '/dashboard/batches',
+            link: `/dashboard/batches?focus=${batchId}`,
             createdBy: context.actorId,
         });
         return ok(context, result);
@@ -267,16 +279,18 @@ export async function PATCH(req: NextRequest) {
         if (!(await batchInScope(context, batchId))) return problem(context, req, 404, 'Not Found', 'Batch not found.');
         const result = await setBatchInstructor(context.tenantId, batchId, instructorId, context.actorId);
         if (result.changed) {
+            const labels = await batchLabels(context.tenantId, batchId);
+            const where = `${result.batch.name}${labels?.programName ? ` (${labels.programName})` : ''}`;
             await emitNotification({
                 tenantId: context.tenantId, branchId: result.batch.branch_id, courseId: result.batch.course_id, batchId,
                 instructorUserId: instructorId, module: 'batches',
                 eventType: instructorId ? 'batch.instructor_assigned' : 'batch.instructor_removed',
-                title: instructorId ? 'Instructor assigned' : 'Instructor removed',
+                title: instructorId ? (result.previous ? 'Coach changed' : 'Coach assigned') : 'Coach removed',
                 message: instructorId
-                    ? `An instructor was assigned to "${result.batch.name}".`
-                    : `"${result.batch.name}" has no instructor now. Assign one from Batches.`,
+                    ? `Coach ${labels?.coachName ?? 'a coach'} has been assigned to ${where}.`
+                    : `${where} has no coach now. Assign one from Batches.`,
                 priority: instructorId ? 'normal' : 'high', entityType: 'batch', entityId: batchId,
-                link: '/dashboard/batches', createdBy: context.actorId,
+                link: `/dashboard/batches?focus=${batchId}`, createdBy: context.actorId,
             });
         }
         return ok(context, { batchId, instructorUserId: instructorId, previousInstructorId: result.previous, changed: result.changed });

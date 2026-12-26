@@ -87,22 +87,16 @@ export async function POST(req: NextRequest) {
         if (!isKnownType && !isValidCustomType) {
             return fail(400, 'Validation Error', 'Class category name must be 2 to 50 characters and cannot contain numbers.');
         }
-        if (location) {
-            const isIndia = !country || country.toLowerCase() === 'india';
-            if (isIndia) {
-                const cleanDigits = location.replace(/\s/g, '');
-                if (/^\d+$/.test(cleanDigits)) {
-                    if (!/^[1-9][0-9]{5}$/.test(cleanDigits)) {
-                        return fail(400, 'Validation Error', 'PIN code must be a valid 6-digit number (e.g. 411038).');
-                    }
-                } else {
-                    const pinMatches = location.match(/\b\d+\b/g);
-                    const hasValidPin = pinMatches && pinMatches.some(p => /^[1-9][0-9]{5}$/.test(p));
-                    if (!hasValidPin) {
-                        return fail(400, 'Validation Error', 'Please include a valid 6-digit PIN code in your location/area (e.g. 411038).');
-                    }
-                }
-            }
+        // The same rules as the sign-up form; these values become the main branch's address (country / state / city
+        // are VARCHAR(100), the PIN or postal code VARCHAR(20))
+        const PLACE = /^[\p{L}][\p{L} .'()&-]*$/u;
+        if (country.length > 60 || !PLACE.test(country)) return fail(400, 'Validation Error', 'Country must be up to 60 letters.');
+        if (state.length < 2 || state.length > 60 || !PLACE.test(state)) return fail(400, 'Validation Error', 'State must be 2 to 60 letters (no numbers).');
+        if (city.length < 2 || city.length > 60 || !PLACE.test(city)) return fail(400, 'Validation Error', 'City must be 2 to 60 letters (no numbers).');
+        if (address.length < 5 || address.length > 200) return fail(400, 'Validation Error', 'Address must be 5 to 200 characters.');
+        const isIndia = country.toLowerCase() === 'india';
+        if (isIndia ? !/^[1-9]\d{5}$/.test(location) : !/^[A-Za-z0-9 -]{3,10}$/.test(location)) {
+            return fail(400, 'Validation Error', isIndia ? 'PIN code must be a valid 6-digit number (e.g. 411038).' : 'Postal code must be 3 to 10 letters, digits, spaces or hyphens.');
         }
         if (acceptTerms !== true) {
             return fail(400, 'Validation Error', 'Please accept the Terms of Service and Privacy Policy.');

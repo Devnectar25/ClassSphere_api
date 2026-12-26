@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import { query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
+import { requireStudentInScope, studentIdsVisible } from '@/lib/api/scope';
 import { emitNotification } from '@/lib/notifications/service';
 
 const RESPONDING_ROLES = ['Instructor', 'Staff', 'BranchManager', 'TenantAdmin', 'PlatformAdmin'];
@@ -11,7 +11,8 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
-        const scopedStudents = await studentIdsInScope(context);
+        // Staff and Instructors: their batches; Branch Managers: their branch; admins: everyone (QA BUG-P-02/P-03)
+        const scopedStudents = await studentIdsVisible(context);
         if (scopedStudents && scopedStudents.size === 0) return ok(context, []);
         const rows = await query<{
             request_id: string; student_id: string; student_name: string; enrollment_number: string | null;
