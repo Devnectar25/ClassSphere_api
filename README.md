@@ -6,21 +6,20 @@ Multi-tenant class management and fee collection platform: students, guardians, 
 
 ```text
 ClassSphere/
-├── frontend/          Next.js web app (UI only) — port 3000
+├── ClassSphere_UI/    Next.js web app (UI only) — port 3000 (separate git repo)
 │   ├── src/app/       Pages: marketing, /register, /dashboard/*, /portal, /admin/*
 │   ├── src/components/
 │   ├── src/lib/       api.ts (HTTP client + hooks), session.ts (sign-in session), workspace.tsx (academy context)
 │   ├── .env           NEXT_PUBLIC_API_BASE_URL (not committed)
 │   └── package.json
-├── backend/           Next.js route handlers (API only) — port 4000
+├── ClassSphere_api/   Next.js route handlers (API only) — port 4000 (separate git repo)
 │   ├── src/app/api/v1/   REST endpoints (/api/v1/*)
 │   ├── src/lib/          db.ts (stored-function executor), auth.ts (sign-in, roles), api/ (context, errors)
-│   ├── database/         migrations, functions, roles, seed, migrate.ts, dump.ts
+│   ├── database/         migrations, functions, roles, seed (dev accounts), migrate.ts, dump.ts
 │   ├── tests/            integration tests against PostgreSQL
 │   ├── .env              DATABASE_URL / DATABASE_DIR, FRONTEND_ORIGIN, AUTH_SECRET (not committed)
 │   └── package.json
-├── Documents/         FRD, technical design, UI references
-└── AGENTS.md, PROJECT.md, TASKS.md, DECISIONS.md, brand.md
+└── Project Root/      Project documentation: start with AI_CONTEXT.md (progress, architecture, API, database, components)
 ```
 
 The frontend never touches the database. All data flows through the backend API, and the backend
@@ -30,28 +29,28 @@ executes only PostgreSQL stored functions (`{schema}.fn_{entity}_{action}`) — 
 
 - Node.js 22+
 - No database server needed for local development: the backend embeds PostgreSQL 18 via
-  [PGlite](https://pglite.dev), stored as files in `backend/database/local-db/`.
+  [PGlite](https://pglite.dev), stored as files in `ClassSphere_api/database/local-db/`.
   Set `DATABASE_URL` to use a PostgreSQL / Supabase server instead.
 
 ## Setup
 
 ```bash
 # 1. Backend
-cd backend
+cd ClassSphere_api
 cp .env.example .env        # never commit .env
 npm install
 npm run db:seed             # creates the local database, applies migrations, functions, roles + dev seed
 npm run dev                 # http://localhost:4000/api/v1/health
 
 # 2. Frontend (new terminal)
-cd frontend
+cd ClassSphere_UI
 cp .env.example .env        # NEXT_PUBLIC_API_BASE_URL=http://localhost:4000/api/v1
 npm install
 npm run dev                 # http://localhost:3000
 ```
 
 Use `npm run db:migrate` to apply schema/function changes without the development seed.
-To start over, stop the backend, delete `backend/database/local-db/` and run `npm run db:seed` again.
+To start over, stop the backend, delete `ClassSphere_api/database/local-db/` and run `npm run db:seed` again.
 
 > The embedded database can be opened by **one process at a time**. Stop `npm run dev` before running
 > `db:migrate`, `db:seed` or `db:dump`. (`npm test` uses its own in-memory database and is safe anytime.)
@@ -60,9 +59,9 @@ To start over, stop the backend, delete `backend/database/local-db/` and run `np
 
 The local database is real PostgreSQL, so the same scripts run unchanged on Supabase:
 
-1. **Schema only (recommended)** — set `DATABASE_URL` in `backend/.env` to the Supabase connection string and run
+1. **Schema only (recommended)** — set `DATABASE_URL` in `ClassSphere_api/.env` to the Supabase connection string and run
    `npm run db:migrate` (add the dev data with `npm run db:seed` if wanted).
-2. **Schema + local data** — run `npm run db:dump` (writes `backend/database/local-dump.sql`), then
+2. **Schema + local data** — run `npm run db:dump` (writes `ClassSphere_api/database/local-dump.sql`), then
    `psql "<supabase connection string>" -f database/local-dump.sql`, then `npm run db:migrate` with `DATABASE_URL`
    set to re-apply the role grants.
 
@@ -100,8 +99,9 @@ branch-scoped may narrow a request to one branch with the `X-Branch-Id` header (
 
 ## Sign-in, roles and branches
 
-Open http://localhost:3000/login. The development seed creates these accounts (password **ClassSphere@2026** for all —
-dev seed only, change or remove before any shared deployment):
+Open http://localhost:3000/login. `npm run db:seed` (local database only) creates these accounts from
+`ClassSphere_api/database/seed/001_dev_seed.sql` (password **ClassSphere@2026** for all — dev seed only, never run it
+against a shared database). Create a parent login from *Guardians → Add Parent* (tick *Create portal login*):
 
 | Account | Role | Lands on |
 | --- | --- | --- |
@@ -110,7 +110,6 @@ dev seed only, change or remove before any shared deployment):
 | west.manager@apex-conservatory.org | Branch Manager — West Wing branch only | /dashboard |
 | bursar@apex-conservatory.org | Finance — fees, invoices, payments, reports | /dashboard |
 | marcus.vance@apex-conservatory.org | Instructor — batches, attendance, notices | /dashboard/students |
-| eleanor.thompson@curator-arts.org | Parent / Guardian — parent portal | /portal |
 
 | Role | Can |
 | --- | --- |
@@ -136,4 +135,4 @@ dev seed only, change or remove before any shared deployment):
   Achievements) with a child switcher for parents of several children.
 - **Academy logo**: *Settings → Branding* (PNG/JPG/WEBP/SVG, ≤ 512 KB); shown on the parent portal and in the workspace.
 
-See `TASKS.md` for remaining work.
+See `Project Root/progress.md` for the current state, open issues and remaining work.

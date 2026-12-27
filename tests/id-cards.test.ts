@@ -13,6 +13,7 @@ const studentsApi = await import('@/app/api/v1/students/route');
 const idCardsApi = await import('@/app/api/v1/id-cards/route');
 const verifyApi = await import('@/app/api/v1/id-cards/verify/route');
 const portalApi = await import('@/app/api/v1/portal/route');
+const achievementsApi = await import('@/app/api/v1/achievements/route');
 
 before(async () => {
     await applyScripts(['migrations', 'functions']);
@@ -34,7 +35,7 @@ async function must(res: Response) {
 }
 
 function call(
-    handler: (req: NextRequest) => Promise<Response>,
+    handler: (req: InstanceType<typeof NextRequest>) => Promise<Response>,
     path: string,
     method: string,
     actor: { id: string; role: string; tenantId?: string; branchId?: string | null } | null,
@@ -45,7 +46,7 @@ function call(
         headers.authorization = `Bearer ${signToken({
             sub: actor.id,
             name: 'Test Actor',
-            tid: actor.tenantId,
+            tid: actor.tenantId ?? null,
             role: actor.role as never,
             bid: actor.branchId ?? null,
             pa: false,
@@ -256,9 +257,8 @@ test('Digital Student ID Card lifecycle across 3 academies', async () => {
 
     // 6. Multi-academy tenant isolation
     assert.ok(listA.cards.every((c: Json) => c.tenantId === acadA.tenantId));
-    assert.equal((await call(idCardsApi.GET, `id-cards?studentId=${createdB1.studentId}`, 'GET', adminA)).status, 200);
-    const crossList = await must(await call(idCardsApi.GET, `id-cards?studentId=${createdB1.studentId}`, 'GET', adminA));
-    assert.equal(crossList.cards.length, 0);
+    // Another academy's student is not found at all (QA BUG-P-01 made the scope check tenant-aware for admins too)
+    assert.equal((await call(idCardsApi.GET, `id-cards?studentId=${createdB1.studentId}`, 'GET', adminA)).status, 404);
 
     // 7. QR verification + Replacement invalidates old token + Suspension/Revocation
     const verifyOk = await must(await call(verifyApi.GET, `id-cards/verify?token=${encodeURIComponent(cardA1.verificationToken)}`, 'GET', null));
@@ -309,6 +309,50 @@ test('Digital Student ID Card lifecycle across 3 academies', async () => {
     assert.equal(guardianCards.cards[0].studentId, createdA1.studentId);
     assert.equal((await call(idCardsApi.GET, `id-cards?studentId=${createdA2.studentId}`, 'GET', guardianActor)).status, 403);
 
+    // An achievement photo uploaded by the academy is shown in the portal; private ones are not sent at all
+    await query(
+        `INSERT INTO engagement.achievements (tenant_id, student_id, title, category, level, visibility, award_date, issuer, photo_file_key, banner_file_key)
+         VALUES ($1, $2, 'Football Champion', 'Competition', 'National', 'public', CURRENT_DATE, 'VIP Member', $3, $4),
+                ($1, $2, 'Hidden Award', 'Competition', 'Institute', 'private', CURRENT_DATE, 'Coach', $3, NULL)`,
+        [acadA.tenantId, createdA1.studentId, PHOTO_1, LOGO_A]);
+
     const portalRes = await must(await call(portalApi.GET, 'portal', 'GET', guardianActor));
     assert.equal(portalRes.wards[0].idCard.cardNumber, replaced.card.cardNumber);
+    const champion = portalRes.wards[0].distinctions.find((d: Json) => d.title === 'Football Champion');
+    assert.equal(champion?.photoUrl, PHOTO_1, 'the photo is returned with the achievement');
+    assert.equal(champion?.bannerUrl, LOGO_A, 'and its banner');
+    assert.ok(!portalRes.wards[0].distinctions.some((d: Json) => d.title === 'Hidden Award'), 'private achievements stay hidden');
+    const onBoard = portalRes.achievementBoard.find((b: Json) => b.title === 'Football Champion');
+    if (onBoard) assert.equal(onBoard.photoUrl, PHOTO_1);
+
+    // Editing an achievement: fields, banner set / removed, photo kept when left out; checks and scope
+    const [{ achievement_id: champId }] = await query<{ achievement_id: string }>(
+        `SELECT achievement_id FROM engagement.achievements WHERE tenant_id = $1 AND title = 'Football Champion'`, [acadA.tenantId]);
+    const edit = (body: Json, actor: { id: string; role: string; tenantId?: string } = adminA) => call(achievementsApi.PUT, 'achievements', 'PUT', actor, {
+        achievementId: champId, title: 'Football Champion 2026', category: 'Competition', level: 'State', visibility: 'public',
+        awardDate: '2026-01-15', issuer: 'District FA', grade: 'Gold', remarks: 'Captain', ...body });
+    await must(await edit({ bannerUrl: LOGO_B }));
+    let [row] = await query<{ title: string; level: string; banner_file_key: string | null; photo_file_key: string | null }>(
+        'SELECT title, level, banner_file_key, photo_file_key FROM engagement.achievements WHERE achievement_id = $1', [champId]);
+    assert.deepEqual([row.title, row.level, row.banner_file_key, row.photo_file_key], ['Football Champion 2026', 'State', LOGO_B, PHOTO_1]);
+    await must(await edit({ bannerUrl: '' }));
+    [row] = await query('SELECT title, level, banner_file_key, photo_file_key FROM engagement.achievements WHERE achievement_id = $1', [champId]);
+    assert.equal(row.banner_file_key, null, 'banner removed');
+    assert.equal(row.photo_file_key, PHOTO_1, 'photo kept when not sent');
+    assert.equal((await edit({ bannerUrl: 'data:image/svg+xml;base64,PHN2Zz4=' })).status, 400, 'only PNG/JPG/WebP/GIF');
+    assert.equal((await edit({ awardDate: '2099-01-01' })).status, 400, 'no future award date');
+    assert.equal((await edit({ level: 'Galactic' })).status, 400, 'known levels only');
+    assert.equal((await edit({ achievementId: '00000000-0000-4000-8000-000000000000' })).status, 404);
+    assert.equal((await edit({}, guardianActor)).status, 403, 'parents cannot edit');
+
+    // Deleting: parents cannot, an unknown id is 404, the owner can and it is gone from the portal
+    const del = (id: string, actor: { id: string; role: string; tenantId?: string } = adminA) =>
+        call(achievementsApi.DELETE, `achievements?achievementId=${id}`, 'DELETE', actor);
+    assert.equal((await del(champId, guardianActor)).status, 403, 'parents cannot delete');
+    assert.equal((await del('00000000-0000-4000-8000-000000000000')).status, 404);
+    await must(await del(champId));
+    const afterDelete = await must(await call(portalApi.GET, 'portal', 'GET', guardianActor));
+    assert.ok(!afterDelete.wards[0].distinctions.some((d: Json) => d.id === champId), 'deleted achievement is gone');
+    const [audit] = await query<{ c: string }>(`SELECT COUNT(*)::text AS c FROM audit.compliance_logs WHERE action = 'achievement.deleted' AND entity_id = $1`, [champId]);
+    assert.equal(audit.c, '1', 'the deletion is audited');
 });

@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { verifyResetChallenge } from '@/lib/auth';
+import { clientIp, hit, tooMany } from '@/lib/api/rate-limit';
+import { passwordVersion, verifyResetChallenge } from '@/lib/auth';
+import { findUser } from '@/lib/api/session';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 
 /**
@@ -19,6 +21,9 @@ export async function POST(req: NextRequest) {
         if (!resetToken) {
             return fail(400, 'Validation Error', 'Reset session is missing. Please send a new OTP.');
         }
+        // Guessing a 6-digit code needs many tries: allow few per reset session and per client (QA F7-01)
+        const wait = Math.max(hit(`otp:token:${resetToken.slice(-32)}`, 5, 15 * 60 * 1000), hit(`otp:ip:${clientIp(req)}`, 30, 15 * 60 * 1000));
+        if (wait) return tooMany(wait, correlationId, req.nextUrl.pathname);
         if (!/^\d{6}$/.test(otp)) {
             return fail(400, 'Validation Error', 'Please enter a valid 6-digit OTP.');
         }
@@ -32,6 +37,11 @@ export async function POST(req: NextRequest) {
                 return fail(400, 'Invalid OTP', 'Incorrect OTP. Please try again.');
             }
             return fail(400, 'Invalid Reset Session', 'Reset session is invalid. Please send a new OTP.');
+        }
+
+        const user = await findUser(null, challenge.userId);
+        if (!user || passwordVersion(user.passwordHash) !== challenge.pv) {
+            return fail(400, 'Invalid Reset Session', 'This code has already been used. Please request a new one.');
         }
 
         return NextResponse.json({

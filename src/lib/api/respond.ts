@@ -21,6 +21,7 @@ const CLIENT_ERRORS: Record<string, [number, string]> = {
     '22007': [400, 'Validation Error'], // invalid datetime format
     '22008': [400, 'Validation Error'], // datetime out of range
     '22003': [400, 'Validation Error'], // numeric out of range
+    '22001': [400, 'Validation Error'], // text longer than its column (a fallback: routes check lengths themselves)
     '22023': [400, 'Validation Error'], // invalid parameter value (business rule)
     '23502': [400, 'Validation Error'], // not-null violation
     '23514': [400, 'Validation Error'], // check violation
@@ -28,7 +29,12 @@ const CLIENT_ERRORS: Record<string, [number, string]> = {
     '23505': [409, 'Conflict'], // unique violation
     '42501': [403, 'Forbidden'], // insufficient privilege (operator role does not allow the action)
     P0002: [404, 'Not Found'], // no data found
+    P0001: [400, 'Validation Error'], // RAISE EXCEPTION without an ERRCODE: business rules in stored functions
     '42725': [500, 'Database Ambiguity'], // ambiguous function overload
+};
+
+const STATUS_TITLES: Record<number, string> = {
+    400: 'Validation Error', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 409: 'Conflict', 422: 'Validation Error',
 };
 
 /** Maps malformed payloads and stored-function errors to RFC 7807 problem details. */
@@ -39,9 +45,16 @@ export function fail(err: unknown, context: Correlated, req: NextRequest) {
     const code = (err as { code?: string }).code;
     const mapped = code ? CLIENT_ERRORS[code] : undefined;
     if (mapped) {
-        return problem(context, req, mapped[0], mapped[1], (err as Error).message);
+        // The database's own wording names column types; say it plainly instead
+        const detail = code === '22001' ? 'A value is too long. Shorten it and try again.' : (err as Error).message;
+        return problem(context, req, mapped[0], mapped[1], detail);
     }
+    // Errors thrown in route/lib code with an explicit client status, e.g. Object.assign(new Error(msg), { status: 404 })
+    const status = (err as { status?: unknown }).status;
+    if (typeof status === 'number' && Number.isInteger(status) && status >= 400 && status < 500) {
+        return problem(context, req, status, STATUS_TITLES[status] ?? 'Request Error', (err as Error).message);
+    }
+    // Unexpected errors are logged in full but never shown: messages can contain SQL or internal details
     console.error(`[${context.correlationId}]`, err);
-    const detail = (err as Error)?.message || 'An unexpected error occurred.';
-    return problem(context, req, 500, 'Internal Server Error', detail);
+    return problem(context, req, 500, 'Internal Server Error', `An unexpected error occurred. Reference: ${context.correlationId}`);
 }

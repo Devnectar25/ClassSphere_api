@@ -4,6 +4,7 @@ import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { batchInScope } from '@/lib/api/scope';
 import { academyToday } from '@/lib/billing/course-period';
+import { emitNotification } from '@/lib/notifications/service';
 
 /** Marks a scheduled test as conducted (completed), which opens marks entry. Allowed on or after the test date. */
 export async function POST(req: NextRequest) {
@@ -17,7 +18,22 @@ export async function POST(req: NextRequest) {
             return problem(context, req, 404, 'Not Found', 'Test not found.');
         }
         const today = await academyToday({ query }, context.tenantId);
-        return ok(context, await callFn('academics.fn_test_complete', context.tenantId, testId, today, context.actorId));
+        const completed = await callFn('academics.fn_test_complete', context.tenantId, testId, today, context.actorId);
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: context.restrictedBranchId ?? context.branchId,
+            batchId: report.test.batchId,
+            module: 'tests',
+            eventType: 'test.completed',
+            title: 'Test Ready for Marks Entry',
+            message: 'A scheduled test has been marked conducted and is ready for marks submission.',
+            priority: 'normal',
+            entityType: 'test',
+            entityId: testId,
+            link: '/dashboard/tests',
+            createdBy: context.actorId,
+        });
+        return ok(context, completed);
     } catch (err) {
         return fail(err, context, req);
     }

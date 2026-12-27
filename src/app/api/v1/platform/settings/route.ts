@@ -60,7 +60,7 @@ export async function GET(req: NextRequest) {
             // Ensure general setting has platformLogo, platformEmail, platformStatus defaults
             if (row.setting_key === 'general') {
                 val = {
-                    platformName: 'ClassShare',
+                    platformName: 'ClassSphere',
                     platformLogo: '/brand-logo.svg',
                     platformEmail: 'admin@classshare.io',
                     supportEmail: 'support@classshare.io',

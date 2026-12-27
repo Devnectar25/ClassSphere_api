@@ -81,10 +81,10 @@ test('staff of a branch without assignments see no courses, batches or students'
     assert.deepEqual([await must(call('guardians', 'GET', u)), (await must(call('invoices', 'GET', u))).invoices, (await must(call('payments', 'GET', u))).payments], [[], [], []]);
     assert.deepEqual((await must(call('tenants', 'GET', u))).staffAccess, { courses: 0, batches: 0 });
     assert.equal((await call('students', 'GET', u, { search: `?studentId=${S.Ann}` })).status, 403);
-    // an account without an active Staff membership reaches nothing either
+    // an account without an active membership is refused outright (authorize checks the membership on every request)
     const [gone] = [await user('Staff', north)];
     await query(`UPDATE tenant.memberships SET is_active = false WHERE membership_id = $1`, [gone.membershipId]);
-    assert.deepEqual(await listed(gone), []);
+    assert.equal((await call('students', 'GET', gone)).status, 403);
 });
 
 test('staff see only their branch and the assigned batch, whatever they ask for', async () => {
@@ -163,11 +163,11 @@ test('a course without chosen batches means all of its batches in the branch; ch
     assert.deepEqual([await names(call('batches', 'GET', u), 'name'), await listed(u).then(l => l.filter((x: string) => x !== 'New'))], [['A1', 'A2'], ['Ann', 'Ben', 'Eve']]);
     await must(assign(u, north, ['A1', 'B1'], ['A2']));
     assert.deepEqual(await names(call('batches', 'GET', u), 'name'), ['A2', 'B1']);
-    // the old token still names the first branch
-    await must(assign(u, south, [], ['X1']));
-    assert.deepEqual([await names(call('batches', 'GET', u), 'name'), await listed(u), await names(call('branches', 'GET', u), 'branchId')], [['X1'], ['Dan'], [south]]);
+    // a member already placed in a branch cannot be moved to another branch through "assign" (staff/route.ts rule)
+    assert.equal((await assign(u, south, [], ['X1'])).status, 400);
+    assert.deepEqual(await names(call('batches', 'GET', u), 'name'), ['A2', 'B1'], 'unchanged after the refused move');
     const logs = await query<Json>(`SELECT details FROM audit.compliance_logs WHERE action = 'staff.access_changed' AND entity_id = $1 ORDER BY created_at`, [u.membershipId]);
-    assert.deepEqual([logs.length, logs[2].details.previous.branchId, logs[2].details.batchIds], [3, north, [B.X1.batch]]);
+    assert.deepEqual([logs.length, logs[1].details.batchIds], [2, [B.A2.batch]]);
 });
 
 test('staff without a branch work across the academy until something is assigned', async () => {
@@ -215,7 +215,8 @@ test('instructors see only their assigned courses, batches, and students', async
     assert.deepEqual(await names(call('courses', 'GET', inst), 'title'), []);
     assert.deepEqual((await must(call('students', 'GET', inst))).students, []);
 
-    await must(assign(inst, south, [], ['X1']));
+    // Instructors get batches through "Assign batches" (the access dialog only sets branch and eligible courses)
+    await must(call('staff', 'PUT', { id: admin, role: 'TenantAdmin' }, { body: { action: 'assign_batches', membershipId: inst.membershipId, batchIds: [B.X1.batch] } }));
     assert.deepEqual(await names(call('batches', 'GET', inst), 'name'), ['X1']);
     assert.deepEqual(await names(call('courses', 'GET', inst), 'title'), ['C-X1']);
     assert.deepEqual((await must(call('students', 'GET', inst))).students.map((x: Json) => x.firstName), ['Dan']);
@@ -242,7 +243,7 @@ test('a batch belongs to the branch of its course, and moving it is saved', asyn
     const branch = async (id: string) => (await query<Json>(`SELECT branch_id FROM academics.batches WHERE batch_id = $1`, [id]))[0].branch_id;
     const made = await must(call('batches', 'POST', boss, { body, header: north }));
     assert.equal(await branch(made.batchId), south, 'the branch of the course, not the selected view');
-    await must(call('batches', 'POST', boss, { body: { ...body, branchId: south }, header: north }));
+    await must(call('batches', 'POST', boss, { body: { ...body, name: 'New batch 2', branchId: south }, header: north }));
     assert.equal((await call('batches', 'POST', await user('TenantAdmin'), { body: { ...body, branchId: randomUUID(), courseId: B.Shared.course } })).status, 400);
 
     const edit = (extra: Json, u: Json = boss) => call('batches', 'PUT', u, { body: { ...body, batchId: B.Shared.batch, courseId: B.Shared.course, name: 'Shared', ...extra } });
@@ -293,3 +294,25 @@ test('students list shows remaining installments and filters by them', async () 
     const own = await must(call('students', 'GET', u, { search: '?q=Inst&installments=2' }));
     assert.deepEqual([own.total, own.students[0].installments.remaining], [1, 2]);
 });
+
+test('notices: edit uses the same checks as create; edit and delete are audited', async () => {
+    const owner = { id: admin, role: 'TenantAdmin' };
+    const created = await must(call('notices', 'POST', owner, { body: { title: 'Sports Day', content: 'Annual sports day', noticeType: 'notice', status: 'draft' } }));
+    const id = created.noticeId;
+    const edit = (body: Json) => call('notices', 'PUT', owner, { body: { noticeId: id, title: 'Sports Day 2027', content: 'Moved to Jan', noticeType: 'notice', status: 'draft', ...body } });
+    await must(edit({}));
+    const [row] = await query<{ title: string }>('SELECT title FROM engagement.notices WHERE notice_id = $1', [id]);
+    assert.equal(row.title, 'Sports Day 2027');
+    assert.equal((await edit({ noticeType: 'event' })).status, 400, 'an event needs start, end and venue');
+    assert.equal((await edit({ noticeType: 'meeting', eventStartAt: '2027-01-10T10:00', meetingLink: 'not a link' })).status, 400, 'meeting link must be a URL');
+    assert.equal((await edit({ targetAudience: 'individual', targetStudentIds: ['00000000-0000-4000-8000-000000000000'] })).status, 400, 'unknown students');
+    assert.equal((await edit({ title: ' ' })).status, 400, 'title required');
+    assert.equal((await edit({ noticeId: 'nope' })).status, 400, 'invalid id');
+    assert.equal((await edit({ noticeId: '00000000-0000-4000-8000-000000000000' })).status, 404);
+    await must(edit({ noticeType: 'event', eventStartAt: '2027-01-10T09:00', eventEndAt: '2027-01-10T13:00', venue: 'Main Ground' }));
+    await must(call('notices', 'DELETE', owner, { search: `?noticeId=${id}` }));
+    assert.equal((await call('notices', 'DELETE', owner, { search: `?noticeId=${id}` })).status, 404, 'already deleted');
+    const audit = await query<{ action: string }>(`SELECT action FROM audit.compliance_logs WHERE entity_id = $1 ORDER BY created_at`, [id]);
+    assert.ok(audit.some(a => a.action === 'notice.updated') && audit.some(a => a.action === 'notice.deleted'));
+});
+

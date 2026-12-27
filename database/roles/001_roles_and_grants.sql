@@ -40,3 +40,12 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA integration TO classsphere_runtime;
 
 -- Explicitly DENY table writes to runtime role as defense-in-depth
 REVOKE INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA platform, identity_app, tenant, academics, billing, engagement, reporting, audit, integration FROM classsphere_runtime;
+
+-- Category modules (030_activity_modules.sql): same execute-only boundary as the schemas above
+REVOKE ALL ON ALL TABLES IN SCHEMA activities FROM PUBLIC;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA activities FROM PUBLIC;
+GRANT ALL ON SCHEMA activities TO classsphere_migration;
+GRANT ALL ON ALL TABLES IN SCHEMA activities TO classsphere_migration;
+GRANT USAGE ON SCHEMA activities TO classsphere_runtime;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA activities TO classsphere_runtime;
+REVOKE INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA activities FROM classsphere_runtime;

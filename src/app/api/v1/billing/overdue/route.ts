@@ -47,12 +47,15 @@ export async function GET(req: NextRequest) {
 
     // Parent / Guardian view: return their linked children's overdue invoices
     if (rawContext.actorRole === 'Guardian') {
+        // The full sign-in checks (active account, membership), not only the token (QA BUG-R-08: a deactivated parent's token still worked)
+        const guardian = await authorize(req, null);
+        if (guardian instanceof Response) return guardian;
         try {
             const household = await callFn<HouseholdResponse>(
                 'reporting.fn_guardian_household',
-                rawContext.tenantId,
+                guardian.tenantId,
                 null,
-                rawContext.actorId
+                guardian.actorId
             );
 
             const items: Array<Record<string, unknown>> = [];

@@ -92,6 +92,31 @@ function computeAcademicSession(issueDate: Date, orgSession?: string | null): st
     return `${startYear}-${endShort}`;
 }
 
+/**
+ * An academic session typed by staff: "2026-27", "2026-2027" or "2026", the end year after the start year.
+ * Returns undefined when blank (the session is then worked out from the issue date). Throws a 22023 error otherwise.
+ */
+export function parseAcademicSession(value: unknown): string | undefined {
+    const s = typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+    if (!s) return undefined;
+    const bad = () => Object.assign(new Error('Academic session must look like 2026-27, 2026-2027 or 2026.'), { code: '22023' });
+    if (s.length > 40) throw Object.assign(new Error('Academic session must be 40 characters or fewer.'), { code: '22023' });
+    const m = /^(\d{4})(?:-(\d{2}|\d{4}))?$/.exec(s);
+    if (!m) throw bad();
+    const start = Number(m[1]);
+    if (start < 2000 || start > 2100) throw bad();
+    if (m[2]) {
+        // "2099-00" ends in 2100
+        let end = Number(m[2]);
+        if (m[2].length === 2) {
+            end += start - (start % 100);
+            if (end <= start) end += 100;
+        }
+        if (end <= start || end - start > 5) throw bad();
+    }
+    return s;
+}
+
 function computeExpiryDate(issueDate: Date, batchEndDate?: string | null, durationMonths?: number | null): string {
     if (batchEndDate) {
         const parsed = new Date(batchEndDate);

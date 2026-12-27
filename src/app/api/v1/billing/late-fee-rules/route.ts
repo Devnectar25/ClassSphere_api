@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server';
 import { callFn } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
+import * as v from '@/lib/api/validate';
 
 /**
  * GET /api/v1/billing/late-fee-rules
@@ -78,34 +79,42 @@ export async function PUT(req: NextRequest) {
             );
         }
 
+        // Keep within NUMERIC(12,2) and give a clear message instead of a raw database error
+        if (numValue > 9_999_999_999) {
+            return problem(context, req, 400, 'Validation Error', 'Rule value is too large.');
+        }
+        if (normalizedMethod === 'percent' && numValue > 100) {
+            return problem(context, req, 400, 'Validation Error', 'A percentage late fee must be between 0 and 100.');
+        }
+
         const numGrace = Number(graceDays ?? 0);
-        if (!Number.isFinite(numGrace) || numGrace < 0) {
+        if (!Number.isInteger(numGrace) || numGrace < 0 || numGrace > 365) {
             return problem(
                 context,
                 req,
                 400,
                 'Validation Error',
-                'Grace days must be a non-negative integer.'
+                'Grace days must be a whole number from 0 to 365.'
             );
         }
 
         const numCap = capAmount !== null && capAmount !== undefined && capAmount !== ''
             ? Number(capAmount)
             : null;
-        if (numCap !== null && (!Number.isFinite(numCap) || numCap < 0)) {
+        if (numCap !== null && (!Number.isFinite(numCap) || numCap < 0 || numCap > 9_999_999_999)) {
             return problem(
                 context,
                 req,
                 400,
                 'Validation Error',
-                'Cap amount must be a non-negative number or null.'
+                'Cap amount must be a non-negative number (at most 9,999,999,999) or empty.'
             );
         }
 
         const result = await callFn(
             'billing.fn_late_fee_rule_upsert',
             context.tenantId,
-            branchId || null,
+            branchId ? v.uuid(branchId, 'Branch') : null,
             normalizedMethod,
             numValue,
             numGrace,

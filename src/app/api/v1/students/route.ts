@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { callFn, query, withTransaction } from '@/lib/db/db';
-import { generatePassword, hashPassword } from '@/lib/auth';
+import { hashPassword } from '@/lib/auth';
+import { enableGuardianLogin } from '@/lib/guardian-login';
 import { authorize } from '@/lib/api/context';
 import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { requireAssignedBatch, requireStudentInScope, staffScope, studentIdsInScope, invoiceIdsInScope } from '@/lib/api/scope';
+import { requireAssignedBatch, requireGuardianInScope, requireStudentInScope, staffScope, studentIdsInScope, invoiceIdsInScope } from '@/lib/api/scope';
 import { billingError, getCreditBalance, getEnrollment, getEnrollmentFinancials, parseAmount } from '@/lib/billing/credit-ledger';
 import { carryForwardShortfall } from '@/lib/billing/installment-carry';
 import { academyToday, assertInstallmentsWithinCourse, getBatchPeriod, getCoursePeriod } from '@/lib/billing/course-period';
@@ -13,6 +14,9 @@ import { parseDate, resolveFeePlanForCourse } from '@/lib/billing/fee-plans';
 import { parseFeePlanInput } from '@/lib/billing/fee-plans';
 import { executeCourseTransfer, listTransfers, type TransferResult, type TransferSummary } from '@/lib/billing/course-transfer';
 import { ensureStudentIdCard, syncIdCardOnStudentChange } from '@/lib/academics/id-cards';
+import { emitNotification } from '@/lib/notifications/service';
+import { batchLabels } from '@/lib/notifications/activity';
+import * as v from '@/lib/api/validate';
 import { generateReceiptNumber } from '@/lib/billing/fee-installments';
 import { calculateStudentCourseProgress } from '@/lib/academics/course-completion';
 import {
@@ -27,6 +31,68 @@ import {
  * Students Directory & Enrollment API — branch-scoped
  * Traceability: TDD Section 10.4, PLT-003, PLT-006
  */
+
+// Rules shared by registration (POST) and Edit student (PUT), so both refuse the same input
+const STUDENT_STATUSES = ['active', 'on-hold', 'inquiry', 'completed', 'withdrawn'];
+const PAYMENT_METHODS = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Razorpay'];
+const GUARDIAN_RELATIONSHIPS = ['Parent', 'Mother', 'Father', 'Guardian', 'Grandparent', 'Other'];
+const ACTIVE_ENROLLMENT = ['enrolled', 'confirmed', 'active', 'approved'];
+const MAX_PHOTO_BYTES = 2 * 1024 * 1024; // the UI's 2 MB limit, measured on the decoded image
+const GUARDIAN_EMAIL_TAKEN = 'A parent with this email already exists. Link the student to them instead.';
+const DUPLICATE_STUDENT_CODE = { students_tenant_id_enrollment_number_key: 'This Student ID is already in use in your academy. Please choose a unique Student ID.' };
+
+/** 2–100 letters (spaces, apostrophes and hyphens allowed), trimmed. */
+function personName(value: unknown, label: string): string {
+    const name = v.requiredText(value, label, { max: 100 });
+    if (name.length < 2 || !/^[a-zA-Z\s'-]+$/.test(name)) v.invalid(`${label} must be at least 2 characters and contain only letters.`);
+    return name;
+}
+
+/** "+91 9876543210": India needs 10 digits starting 6–9, other countries 7–15 digits. */
+function formatMobile(rawPhone: string, rawCountryCode: unknown, forGuardian = false): string {
+    const countryCode = String(rawCountryCode ?? '').trim() || '+91';
+    if (!/^\+\d{1,4}$/.test(countryCode)) v.invalid('Choose a valid country code.');
+    let localDigits = rawPhone;
+    if (localDigits.startsWith(countryCode)) {
+        localDigits = localDigits.slice(countryCode.length).trim();
+    } else if (localDigits.startsWith('+')) {
+        const parts = localDigits.split(/\s+/);
+        if (parts.length > 1) localDigits = parts.slice(1).join('');
+    }
+    const digits = localDigits.replace(/\D/g, '');
+    if (countryCode === '+91' || rawPhone.startsWith('+91')) {
+        if (!/^[6-9]\d{9}$/.test(digits)) {
+            v.invalid(`Enter a valid 10-digit mobile number${forGuardian ? ' for the guardian' : ''} starting with 6, 7, 8, or 9.`);
+        }
+    } else if (digits.length < 7 || digits.length > 15) {
+        v.invalid(forGuardian ? 'Enter a valid mobile number for the guardian.' : 'Enter a valid mobile number for the selected country.');
+    }
+    const formatted = `${countryCode} ${digits}`;
+    // The shared rule also refuses numbers such as 9999999999
+    v.phone(formatted, forGuardian ? 'Guardian mobile number' : 'Mobile number');
+    return formatted;
+}
+
+/** A PNG, JPEG or WebP data URL of at most 2 MB; on edit also an https:// link. Returns the problem, or null. */
+function photoProblem(photo: string, allowLink: boolean): string | null {
+    const dataUrl = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]*)$/.exec(photo);
+    if (dataUrl) {
+        const b64 = dataUrl[2];
+        const bytes = Math.floor(b64.length * 3 / 4) - (b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0);
+        return bytes > MAX_PHOTO_BYTES ? 'Student photo must be 2 MB or smaller.' : null;
+    }
+    if (allowLink && /^https:\/\/\S+$/i.test(photo) && photo.length <= 2048) return null;
+    return allowLink
+        ? 'Student photo must be a PNG, JPG, or WebP image, or an https:// image link.'
+        : 'Student photo must be a valid PNG, JPG, or WebP image data URL.';
+}
+
+/** Money with at most 2 decimals, 0 to 10,00,000. */
+function kitFeeOf(value: unknown): number {
+    const fee = v.num(value, 'Welcome kit fee', { min: 0, max: 1000000, optional: true }) ?? 0;
+    if (Math.abs(fee * 100 - Math.round(fee * 100)) > 1e-6) v.invalid('Welcome kit fee can have at most 2 decimal places.');
+    return Math.round(fee * 100) / 100;
+}
 interface InstallmentSummary { total: number; paid: number; remaining: number; overdue: number; nextDueDate: string | null; nextAmount: number | null; balance: number }
 
 /** Installments of each student from the invoice records: how many are paid, still open and overdue, and the next one due. */
@@ -57,6 +123,8 @@ function matchesInstallments(filter: string, summary: InstallmentSummary | undef
     return remaining === Number(filter);
 }
 
+// welcome_kit_* columns come from migration 034 (they were added at runtime before)
+
 export async function GET(req: NextRequest) {
     const context = await authorize(req, 'students.read');
     if (context instanceof Response) return context;
@@ -65,20 +133,25 @@ export async function GET(req: NextRequest) {
     // Fast next student ID suggestion endpoint
     if (searchParams.get('action') === 'next-id') {
         try {
+            const rawPrefix = (searchParams.get('prefix') || 'STUD')
+                .trim()
+                .toUpperCase()
+                .replace(/[^A-Z0-9_-]/g, '') || 'STUD';
+            const pattern = `^${rawPrefix}-([0-9]+)$`;
             const rows = await query<{ max_seq: number }>(
                 `SELECT COALESCE(MAX(
-                    CASE 
-                        WHEN enrollment_number ~* '^STUD-([0-9]+)$' THEN
-                            SUBSTRING(enrollment_number FROM '^STUD-([0-9]+)$')::INT
+                    CASE
+                        WHEN enrollment_number ~* $2 THEN
+                            SUBSTRING(enrollment_number FROM $2)::INT
                         ELSE 0
                     END
                 ), 0) + 1 AS max_seq
                 FROM academics.students
                 WHERE tenant_id = $1`,
-                [context.tenantId]
+                [context.tenantId, pattern]
             );
             let nextSeq = rows[0]?.max_seq || 1;
-            let candidate = `STUD-${String(nextSeq).padStart(2, '0')}`;
+            let candidate = `${rawPrefix}-${String(nextSeq).padStart(2, '0')}`;
             while (true) {
                 const dupCheck = await query<{ student_id: string }>(
                     `SELECT student_id FROM academics.students WHERE tenant_id = $1 AND enrollment_number = $2`,
@@ -86,7 +159,7 @@ export async function GET(req: NextRequest) {
                 );
                 if (dupCheck.length === 0) break;
                 nextSeq++;
-                candidate = `STUD-${String(nextSeq).padStart(2, '0')}`;
+                candidate = `${rawPrefix}-${String(nextSeq).padStart(2, '0')}`;
             }
             return ok(context, { nextId: candidate });
         } catch (err) {
@@ -331,6 +404,22 @@ export async function GET(req: NextRequest) {
                     });
                 }
             }
+            const wkRows = await query<{
+                welcome_kit_selected: boolean;
+                welcome_kit_template_id: string | null;
+                welcome_kit_template_name: string | null;
+                welcome_kit_fee_mode: string | null;
+                welcome_kit_fee: string;
+                welcome_kit_fee_status: string;
+                welcome_kit_issue_status: string;
+            }>(
+                `SELECT welcome_kit_selected, welcome_kit_template_id, welcome_kit_template_name,
+                        welcome_kit_fee_mode, welcome_kit_fee::text, welcome_kit_fee_status, welcome_kit_issue_status
+                 FROM academics.students WHERE student_id = $1 AND tenant_id = $2`,
+                [studentIdParam, context.tenantId]
+            );
+            const wk = wkRows[0];
+
             return ok(context, {
                 student: {
                     studentId: student.student_id,
@@ -348,6 +437,15 @@ export async function GET(req: NextRequest) {
                     photo: student.photo,
                     createdAt: student.created_at
                 },
+                welcomeKit: wk ? {
+                    selected: Boolean(wk.welcome_kit_selected),
+                    templateId: wk.welcome_kit_template_id,
+                    templateName: wk.welcome_kit_template_name,
+                    feeMode: wk.welcome_kit_fee_mode,
+                    fee: Number(wk.welcome_kit_fee) || 0,
+                    feeStatus: wk.welcome_kit_fee_status || 'none',
+                    issueStatus: wk.welcome_kit_issue_status || 'not_applicable',
+                } : null,
                 enrollments: enrollments.map(e => {
                     const fin = financials.get(e.enrollment_id)!;
                     const totalFee = fin.courseFee;
@@ -414,8 +512,11 @@ export async function GET(req: NextRequest) {
         }
     }
 
-    const limit = Math.min(parseInt(searchParams.get('limit') || '50', 10), 200);
-    const offset = parseInt(searchParams.get('offset') || '0', 10);
+    // Bad or negative paging values fall back to the defaults instead of a database error (QA BUG-A-10/R-17)
+    const rawLimit = parseInt(searchParams.get('limit') || '50', 10);
+    const rawOffset = parseInt(searchParams.get('offset') || '0', 10);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 50;
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.min(rawOffset, 1_000_000) : 0;
 
     const branchParam = searchParams.get('branchId');
     const effectiveBranch = context.restrictedBranchId ?? ((branchParam && branchParam !== 'all') ? branchParam : (context.branchId || null));
@@ -517,10 +618,14 @@ export async function POST(req: NextRequest) {
                 return problem(context, req, 400, 'Validation Error', 'Student, Branch, Course, Batch, and Enrollment Date are all required fields.');
             }
 
-            const enrollmentDate = new Date(enrollmentDateRaw);
-            if (isNaN(enrollmentDate.getTime())) {
-                return problem(context, req, 400, 'Validation Error', 'Invalid enrollment date provided.');
+            v.uuid(courseId, 'Course');
+            v.uuid(batchId, 'Batch');
+            const enrollmentDay = v.date(enrollmentDateRaw, 'Enrollment date') as string;
+            const today = await academyToday({ query }, context.tenantId);
+            if (enrollmentDay > today) {
+                return problem(context, req, 400, 'Validation Error', 'Enrollment date cannot be in the future.');
             }
+            const enrollmentDate = new Date(`${enrollmentDay}T00:00:00Z`);
 
             // 2. Validate student exists and is active
             const studentRows = await query<{
@@ -555,9 +660,11 @@ export async function POST(req: NextRequest) {
                 capacity: number;
                 course_title: string;
                 tuition_amount: string;
+                start_date: string | null;
+                end_date: string | null;
             }>(
                 `SELECT b.batch_id, b.name, b.course_id, b.branch_id, b.capacity,
-                        c.title AS course_title, c.tuition_amount
+                        c.title AS course_title, c.tuition_amount, b.start_date::text AS start_date, b.end_date::text AS end_date
                  FROM academics.batches b
                  JOIN academics.courses c ON c.course_id = b.course_id
                  WHERE b.batch_id = $1 AND b.tenant_id = $2`,
@@ -577,8 +684,16 @@ export async function POST(req: NextRequest) {
                 return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' does not belong to the selected branch.`);
             }
 
+            // A batch that has already started cannot be joined before its start (an upcoming batch may be joined ahead)
+            if (batch.start_date && batch.start_date <= today && enrollmentDay < batch.start_date) {
+                return problem(context, req, 400, 'Validation Error', `Enrollment date cannot be before the batch start date (${batch.start_date}).`);
+            }
+            if (batch.end_date && enrollmentDay > batch.end_date) {
+                return problem(context, req, 400, 'Validation Error', `Enrollment date cannot be after the batch end date (${batch.end_date}).`);
+            }
+
             // Also check branch scope if context is branch-scoped
-            if (context.branchId && branchId !== context.branchId) {
+            if (context.restrictedBranchId && branchId !== context.restrictedBranchId) { // the user's own branch limit, not the branch picked in the header (QA BUG-A-12)
                 return problem(context, req, 403, 'Forbidden', 'Cannot enroll student into another branch batch.');
             }
 
@@ -943,7 +1058,7 @@ export async function POST(req: NextRequest) {
             }
 
             // Also check branch scope if context is branch-scoped
-            if (context.branchId && destinationBranchId !== context.branchId) {
+            if (context.restrictedBranchId && destinationBranchId !== context.restrictedBranchId) { // QA BUG-A-12
                 return problem(context, req, 403, 'Forbidden', 'Cannot transfer student into another branch batch.');
             }
 
@@ -1076,112 +1191,66 @@ export async function POST(req: NextRequest) {
             }, 200);
         }
 
-        // Entitlement limit check (PLT-005, PLT-006)
-        const check = await callFn<{ allowed: boolean; maximum: number; planTier: string }>(
-            'tenant.fn_entitlement_check', context.tenantId, 'seats');
-        if (!check.allowed) {
-            return problem(context, req, 402, 'Subscription Entitlement Exceeded',
-                `Seat limit of ${check.maximum} reached for ${check.planTier} tier. Upgrade subscription to enroll more students.`);
+        if (!String(body.firstName ?? '').trim() || !String(body.lastName ?? '').trim() || !String(body.email ?? '').trim()) {
+            return problem(context, req, 400, 'Validation Error', 'First name, last name, and email are required fields.');
         }
-        const firstName = String(body.firstName ?? '').trim();
-        const lastName = String(body.lastName ?? '').trim();
-        const email = String(body.email ?? '').trim().toLowerCase();
+        const firstName = personName(body.firstName, 'First name');
+        const lastName = personName(body.lastName, 'Last name');
+        const email = v.email(body.email, 'Email address') as string;
         const rawPhone = String(body.phone ?? '').trim();
-        const countryCode = String(body.countryCode ?? '+91').trim();
         const photo = typeof body.photo === 'string' && body.photo ? body.photo.trim() : null;
         const { dateOfBirth, matriculationYear, academicStanding, batchId, branchId } = body;
 
-        if (!firstName || !lastName || !email) {
-            return problem(context, req, 400, 'Validation Error', 'First name, last name, and email are required fields.');
-        }
-        if (firstName.length < 2 || !/^[a-zA-Z\s'-]+$/.test(firstName)) {
-            return problem(context, req, 400, 'Validation Error', 'First name must be at least 2 characters and contain only letters.');
-        }
-        if (lastName.length < 2 || !/^[a-zA-Z\s'-]+$/.test(lastName)) {
-            return problem(context, req, 400, 'Validation Error', 'Last name must be at least 2 characters and contain only letters.');
-        }
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-            return problem(context, req, 400, 'Validation Error', 'Enter a valid email address.');
-        }
-        if (photo && !/^data:image\/(png|jpeg|webp|jpg);base64,/.test(photo)) {
-            return problem(context, req, 400, 'Validation Error', 'Student photo must be a valid PNG, JPG, or WebP image data URL.');
-        }
+        const photoError = photo ? photoProblem(photo, false) : null;
+        if (photoError) return problem(context, req, 400, 'Validation Error', photoError);
+        const formattedPhone: string | null = rawPhone ? formatMobile(rawPhone, body.countryCode) : null;
 
-        let formattedPhone: string | null = null;
-        if (rawPhone) {
-            let localDigits = rawPhone;
-            if (countryCode && localDigits.startsWith(countryCode)) {
-                localDigits = localDigits.slice(countryCode.length).trim();
-            } else if (localDigits.startsWith('+')) {
-                const parts = localDigits.split(/\s+/);
-                if (parts.length > 1) {
-                    localDigits = parts.slice(1).join('');
-                }
-            }
-            const phoneDigits = localDigits.replace(/\D/g, '');
-            const isIndia = countryCode === '+91' || rawPhone.startsWith('+91') || (!countryCode && phoneDigits.length === 10);
-            if (isIndia) {
-                if (phoneDigits.length !== 10 || !/^[6-9]\d{9}$/.test(phoneDigits)) {
-                    return problem(context, req, 400, 'Validation Error', 'Enter a valid 10-digit mobile number starting with 6, 7, 8, or 9.');
-                }
-            } else {
-                if (phoneDigits.length < 7 || phoneDigits.length > 15) {
-                    return problem(context, req, 400, 'Validation Error', 'Enter a valid mobile number for the selected country.');
-                }
-            }
-            formattedPhone = `${countryCode} ${phoneDigits}`.trim();
-        }
-
-        // Validate guardian information if provided
+        // Validate guardian information if provided: everything is checked before the student is created
         const guardian = body.guardian;
         let formattedGuardianPhone: string | null = null;
+        let existingGuardianId: string | null = null;
+        let newGuardian: { firstName: string; lastName: string; email: string; relationship: string; photo?: string | null } | null = null;
         if (guardian) {
             if (guardian.mode === 'existing') {
                 if (!guardian.guardianId) {
                     return problem(context, req, 400, 'Validation Error', 'Please select an existing guardian to link.');
                 }
+                existingGuardianId = v.uuid(guardian.guardianId, 'Guardian') as string;
+                const [found] = await query(`SELECT 1 FROM academics.guardians WHERE guardian_id = $1 AND tenant_id = $2`, [existingGuardianId, context.tenantId]);
+                if (!found) return problem(context, req, 404, 'Not Found', 'The selected guardian was not found in this academy.');
+                // A branch user links only parents of their own branch's students (QA F7-15)
+                await requireGuardianInScope(context, existingGuardianId);
             } else {
-                const gFirstName = String(guardian.firstName ?? '').trim();
-                const gLastName = String(guardian.lastName ?? '').trim();
-                const gEmail = String(guardian.email ?? '').trim().toLowerCase();
-                const gRawPhone = String(guardian.phone ?? '').trim();
-                const gCountryCode = String(guardian.countryCode ?? '+91').trim();
-
-                if (!gFirstName || !gLastName) {
+                if (!String(guardian.firstName ?? '').trim() || !String(guardian.lastName ?? '').trim()) {
                     return problem(context, req, 400, 'Validation Error', 'Guardian first and last name are required.');
                 }
-                if (gFirstName.length < 2 || !/^[a-zA-Z\s'-]+$/.test(gFirstName)) {
-                    return problem(context, req, 400, 'Validation Error', 'Guardian first name must contain only letters and be at least 2 characters.');
+                const relationship = v.text(guardian.relationship, 'Relationship', { max: 50, optional: true }) ?? 'Parent';
+                if (!GUARDIAN_RELATIONSHIPS.includes(relationship)) v.invalid('Choose the guardian\'s relationship from the list.');
+                const rawGuardianPhoto = typeof guardian.photo === 'string' ? guardian.photo.trim() : '';
+                let validatedGuardianPhoto: string | null = null;
+                if (rawGuardianPhoto) {
+                    const photoMatch = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(rawGuardianPhoto);
+                    if (!photoMatch) return problem(context, req, 400, 'Validation Error', 'Guardian photo must be a PNG, JPG or WebP image.');
+                    if (Math.floor((photoMatch[2].length * 3) / 4) > 2 * 1024 * 1024) {
+                        return problem(context, req, 400, 'Validation Error', 'Guardian photo must be 2 MB or smaller.');
+                    }
+                    validatedGuardianPhoto = rawGuardianPhoto;
                 }
-                if (gLastName.length < 2 || !/^[a-zA-Z\s'-]+$/.test(gLastName)) {
-                    return problem(context, req, 400, 'Validation Error', 'Guardian last name must contain only letters and be at least 2 characters.');
-                }
-                if (!gEmail || !/^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/.test(gEmail)) {
-                    return problem(context, req, 400, 'Validation Error', 'Enter a valid guardian email address.');
-                }
+                newGuardian = {
+                    firstName: personName(guardian.firstName, 'Guardian first name'),
+                    lastName: personName(guardian.lastName, 'Guardian last name'),
+                    email: v.email(guardian.email, 'Guardian email address') as string,
+                    relationship,
+                    photo: validatedGuardianPhoto,
+                };
+                const gRawPhone = String(guardian.phone ?? '').trim();
                 if (!gRawPhone) {
                     return problem(context, req, 400, 'Validation Error', 'Guardian phone number is required.');
                 }
-
-                let gLocalDigits = gRawPhone;
-                if (gCountryCode && gLocalDigits.startsWith(gCountryCode)) {
-                    gLocalDigits = gLocalDigits.slice(gCountryCode.length).trim();
-                } else if (gLocalDigits.startsWith('+')) {
-                    const parts = gLocalDigits.split(/\s+/);
-                    if (parts.length > 1) gLocalDigits = parts.slice(1).join('');
-                }
-                const gDigits = gLocalDigits.replace(/\D/g, '');
-                const isGIndia = gCountryCode === '+91' || gRawPhone.startsWith('+91') || (!gCountryCode && gDigits.length === 10);
-                if (isGIndia) {
-                    if (gDigits.length !== 10 || !/^[6-9]\d{9}$/.test(gDigits)) {
-                        return problem(context, req, 400, 'Validation Error', 'Enter a valid 10-digit mobile number for the guardian starting with 6, 7, 8, or 9.');
-                    }
-                } else {
-                    if (gDigits.length < 7 || gDigits.length > 15) {
-                        return problem(context, req, 400, 'Validation Error', 'Enter a valid mobile number for the guardian.');
-                    }
-                }
-                formattedGuardianPhone = `${gCountryCode} ${gDigits}`.trim();
+                formattedGuardianPhone = formatMobile(gRawPhone, guardian.countryCode, true);
+                // One parent record per email: a known parent is linked, not created twice
+                const [taken] = await query(`SELECT 1 FROM academics.guardians WHERE tenant_id = $1 AND lower(email) = $2 LIMIT 1`, [context.tenantId, newGuardian.email]);
+                if (taken) return problem(context, req, 409, 'Conflict', GUARDIAN_EMAIL_TAKEN);
             }
         }
 
@@ -1201,21 +1270,26 @@ export async function POST(req: NextRequest) {
                 return problem(context, req, 409, 'Conflict', `Student ID '${studentCode}' is already in use in your academy. Please choose a unique Student ID.`);
             }
         } else {
-            // Auto-generate next sequential STUD-XX
+            // Auto-generate the next ID with the academy type's prefix (ATHLETE-01 for sports, …), like the UI (QA S-023)
+            const [org] = await query<{ academy_type: string | null }>(`SELECT academy_type FROM tenant.organizations WHERE tenant_id = $1`, [context.tenantId]);
+            const type = (org?.academy_type ?? '').toLowerCase();
+            const idPrefix = type.includes('sport') ? 'ATHLETE' : type.includes('karate') || type.includes('martial') ? 'KARATE'
+                : type.includes('dance') ? 'DANCE' : type.includes('music') ? 'MUSIC' : type.includes('art') ? 'ART' : 'STUD';
+            const idPattern = `^${idPrefix}-([0-9]+)$`;
             const rows = await query<{ max_seq: number }>(
                 `SELECT COALESCE(MAX(
                     CASE 
-                        WHEN enrollment_number ~* '^STUD-([0-9]+)$' THEN
-                            SUBSTRING(enrollment_number FROM '^STUD-([0-9]+)$')::INT
+                        WHEN enrollment_number ~* $2 THEN
+                            SUBSTRING(enrollment_number FROM $2)::INT
                         ELSE 0
                     END
                 ), 0) + 1 AS max_seq
                 FROM academics.students
                 WHERE tenant_id = $1`,
-                [context.tenantId]
+                [context.tenantId, idPattern]
             );
             let nextSeq = rows[0]?.max_seq || 1;
-            let candidate = `STUD-${String(nextSeq).padStart(2, '0')}`;
+            let candidate = `${idPrefix}-${String(nextSeq).padStart(2, '0')}`;
             while (true) {
                 const dupCheck = await query<{ student_id: string }>(
                     `SELECT student_id FROM academics.students WHERE tenant_id = $1 AND enrollment_number = $2`,
@@ -1223,7 +1297,7 @@ export async function POST(req: NextRequest) {
                 );
                 if (dupCheck.length === 0) break;
                 nextSeq++;
-                candidate = `STUD-${String(nextSeq).padStart(2, '0')}`;
+                candidate = `${idPrefix}-${String(nextSeq).padStart(2, '0')}`;
             }
             studentCode = candidate;
         }
@@ -1239,6 +1313,46 @@ export async function POST(req: NextRequest) {
             const period = batchId ? await getBatchPeriod({ query }, context.tenantId, batchId)
                 : courseId ? await getCoursePeriod({ query }, context.tenantId, courseId) : null;
             if (period) assertInstallmentsWithinCourse(period, dates);
+        }
+
+        // The same child twice: same name and the same email or mobile (siblings may share contact details) (QA S-019)
+        {
+            const phoneDigits10 = (formattedPhone ?? '').replace(/\D/g, '').slice(-10);
+            const [dup] = await query<{ enrollment_number: string | null }>(
+                `SELECT enrollment_number FROM academics.students
+                 WHERE tenant_id = $1 AND lower(trim(first_name)) = lower($2) AND lower(trim(last_name)) = lower($3)
+                   AND (lower(email) = $4 OR ($5 <> '' AND right(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $5))
+                 LIMIT 1`,
+                [context.tenantId, firstName, lastName, email, phoneDigits10]);
+            if (dup) {
+                return problem(context, req, 409, 'Conflict', `${firstName} ${lastName} is already registered${dup.enrollment_number ? ` (${dup.enrollment_number})` : ''} with this email or mobile number.`);
+            }
+        }
+
+        // Date of birth: a real date, not in the future and not more than 120 years ago
+        const dob = v.date(dateOfBirth, 'Date of birth', { optional: true });
+        if (dob) {
+            const today = v.todayIn();
+            if (dob > today) return problem(context, req, 400, 'Validation Error', 'Date of birth cannot be in the future.');
+            if (Number(today.slice(0, 4)) - Number(dob.slice(0, 4)) > 120) {
+                return problem(context, req, 400, 'Validation Error', 'Enter a realistic date of birth.');
+            }
+        }
+
+        // The batch must belong to the chosen course and to the student's branch (same rule as action=add-course)
+        if (batchId) {
+            const [batch] = await query<{ name: string; course_id: string; branch_id: string | null }>(
+                `SELECT name, course_id, branch_id FROM academics.batches WHERE batch_id = $1 AND tenant_id = $2`,
+                [v.uuid(batchId, 'Batch'), context.tenantId]);
+            if (!batch) return problem(context, req, 404, 'Not Found', 'Selected batch does not exist.');
+            const chosenCourse = body.courseId || body.feeStructure?.courseId;
+            if (chosenCourse && chosenCourse !== batch.course_id) {
+                return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' belongs to a different course.`);
+            }
+            const studentBranch = context.branchId ?? branchId ?? null;
+            if (studentBranch && batch.branch_id && batch.branch_id !== studentBranch) {
+                return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' does not belong to the student's branch.`);
+            }
         }
 
         // Validate selected subjects (if enrolling in a course/batch) before creating student
@@ -1258,9 +1372,66 @@ export async function POST(req: NextRequest) {
             resolvedSubjects = await resolveCourseSubjects({ query }, context.tenantId, resolvedCourseId, initialRequestedSubjectIds);
         }
 
+        // Fee structure (One-time or Installments): worked out and checked before the student is created, so a refused
+        // discount or payment leaves nothing half saved
+        const feeStructure = body.feeStructure;
+        const rawWk = body.welcomeKit && typeof body.welcomeKit === 'object' ? body.welcomeKit : null;
+        const wkSelected = Boolean(rawWk?.selected);
+        const wkTemplateId = wkSelected && rawWk?.templateId ? String(rawWk.templateId).trim().slice(0, 120) : null;
+        const wkTemplateName = wkSelected && rawWk?.templateName ? String(rawWk.templateName).trim().slice(0, 200) : null;
+        const wkFeeMode = wkSelected ? (rawWk?.kitFeeMode === 'Charged separately' ? 'Charged separately' : 'Included in fee') : null;
+        const authoritativeKitFee = (wkSelected && wkFeeMode === 'Charged separately') ? kitFeeOf(rawWk?.kitFee) : 0;
+
+        const hasSubjectAdjustedFee = Boolean(
+            resolvedSubjects && (
+                resolvedSubjects.courseHasSubjectFees ||
+                (resolvedSubjects.availableSubjects.length > 0 && resolvedSubjects.selectedSubjects.length < resolvedSubjects.availableSubjects.length)
+            )
+        );
+        const baseTuitionAmount = hasSubjectAdjustedFee && resolvedSubjects
+            ? resolvedSubjects.authoritativeCourseFee
+            // The course's fee from the database, never the amount the form sends (QA BUG-A-03: a 24,000 course was invoiced at 1)
+            : resolvedSubjects ? Number(resolvedSubjects.courseTuitionAmount || 0) : Number(feeStructure?.courseFee || 0);
+        const resolvedPlan = resolvedCourseId && feeStructure
+            ? await resolveFeePlanForCourse({ query }, context.tenantId, {
+                courseId: resolvedCourseId,
+                batchId: batchId || null,
+                branchId: context.branchId ?? branchId ?? null,
+                tuitionAmount: baseTuitionAmount,
+                templatePlanId: feeStructure?.feePlanId || body.feePlanId || null,
+            })
+            : null;
+        const authoritativeCourseFee = resolvedPlan ? resolvedPlan.grossTotal : baseTuitionAmount;
+        const manualDiscount = v.num(feeStructure?.discountAmount, 'Discount', { min: 0, optional: true }) ?? 0;
+        if (manualDiscount > authoritativeCourseFee + 0.005) {
+            return problem(context, req, 400, 'Validation Error', 'Discount cannot exceed the course fee.');
+        }
+        const authoritativeDiscount = manualDiscount > 0 ? manualDiscount : (resolvedPlan?.discount ?? 0);
+        // Server-calculated whenever the course is known: its fee less the recorded discount
+        const baseCourseFinalFee = (hasSubjectAdjustedFee || resolvedSubjects || (resolvedPlan && resolvedPlan.additionalHeadsTotal > 0))
+            ? Math.max(0, Math.round((authoritativeCourseFee - authoritativeDiscount) * 100) / 100)
+            : Math.max(0, Math.round((Number(feeStructure?.finalFee || 0) - authoritativeKitFee) * 100) / 100);
+
+        const authoritativeFinalFee = Math.round((baseCourseFinalFee + authoritativeKitFee) * 100) / 100;
+        let wkFeeStatus: string = !wkSelected ? 'none' : (authoritativeKitFee > 0 ? 'pending' : 'included');
+        const wkIssueStatus: string = wkSelected ? 'pending' : 'not_applicable';
+
+        // Money received at registration: never more than the fee it pays, by a listed method
+        const rawInitialPayment = feeStructure?.initialPayment;
+        const initialPaymentAmount = v.num(rawInitialPayment?.amount, 'Initial payment', { min: 0, optional: true }) ?? 0;
+        const initialPaymentMethod = v.text(rawInitialPayment?.paymentMethod, 'Payment method', { max: 50, optional: true }) ?? 'Cash';
+        if (!PAYMENT_METHODS.includes(initialPaymentMethod)) v.invalid(`Payment method must be one of: ${PAYMENT_METHODS.join(', ')}.`);
+        const initialPaymentReference = v.text(rawInitialPayment?.paymentReference, 'Payment reference', { max: 100, optional: true });
+        const createsFeeInvoices = Boolean(feeStructure && (authoritativeFinalFee > 0 || (Array.isArray(feeStructure.installments) && feeStructure.installments.length > 0 && Number(feeStructure.finalFee) > 0)));
+        const invoicedTotal = !createsFeeInvoices ? 0 : authoritativeFinalFee > 0 ? authoritativeFinalFee
+            : (feeStructure.installments as Array<{ amount?: unknown }>).reduce((sum, i) => sum + (Number(i.amount) || 0), 0);
+        if (initialPaymentAmount > invoicedTotal + 0.005) {
+            return problem(context, req, 400, 'Validation Error', 'Initial payment cannot exceed the final fee.');
+        }
+
         // Branch-scoped users always enroll into their own branch
         const result = await callFn<{ studentId: string; enrollmentNumber: string }>('academics.fn_student_create',
-            context.tenantId, firstName, lastName, email, formattedPhone, dateOfBirth || null, studentCode,
+            context.tenantId, firstName, lastName, email, formattedPhone, dob, studentCode,
             matriculationYear || null, academicStanding || null, batchId || null,
             context.branchId ?? branchId ?? null, context.actorId);
 
@@ -1273,6 +1444,7 @@ export async function POST(req: NextRequest) {
 
         let createdEnrollmentId: string | null = null;
         let snapshottedSubjects: Array<{ subjectId: string; name: string; feeAmount: number; enrollmentSubjectId: string }> = [];
+
         if (result?.studentId && batchId) {
             const [enrRow] = await query<{ enrollment_id: string }>(
                 `SELECT enrollment_id FROM academics.enrollments WHERE tenant_id = $1 AND student_id = $2 AND batch_id = $3 ORDER BY enrolled_at DESC LIMIT 1`,
@@ -1286,28 +1458,7 @@ export async function POST(req: NextRequest) {
             }
         }
 
-        // Process fee structure (One-time or Installments) or legacy fee status
-        const feeStructure = body.feeStructure;
-        const baseTuitionAmount = resolvedSubjects?.courseHasSubjectFees
-            ? resolvedSubjects.authoritativeCourseFee
-            : Number(feeStructure?.courseFee || resolvedSubjects?.courseTuitionAmount || 0);
-        const resolvedPlan = resolvedCourseId && feeStructure
-            ? await resolveFeePlanForCourse({ query }, context.tenantId, {
-                courseId: resolvedCourseId,
-                batchId: batchId || null,
-                branchId: context.branchId ?? branchId ?? null,
-                tuitionAmount: baseTuitionAmount,
-                templatePlanId: feeStructure?.feePlanId || body.feePlanId || null,
-            })
-            : null;
-        const authoritativeCourseFee = resolvedPlan ? resolvedPlan.grossTotal : baseTuitionAmount;
-        const manualDiscount = Math.max(0, Number(feeStructure?.discountAmount || 0));
-        const authoritativeDiscount = manualDiscount > 0 ? manualDiscount : (resolvedPlan?.discount ?? 0);
-        const authoritativeFinalFee = (resolvedSubjects?.courseHasSubjectFees || (resolvedPlan && resolvedPlan.additionalHeadsTotal > 0))
-            ? Math.max(0, Math.round((authoritativeCourseFee - authoritativeDiscount) * 100) / 100)
-            : Number(feeStructure?.finalFee || 0);
-
-        if (result?.studentId && feeStructure && (authoritativeFinalFee > 0 || (Array.isArray(feeStructure.installments) && feeStructure.installments.length > 0 && Number(feeStructure.finalFee) > 0))) {
+        if (result?.studentId && createsFeeInvoices) {
             let courseTitle = feeStructure.courseTitle || resolvedSubjects?.courseTitle || '';
             if (!courseTitle && (body.courseId || batchId)) {
                 if (batchId) {
@@ -1345,10 +1496,9 @@ export async function POST(req: NextRequest) {
             const initialCount = parseInt(countRows[0]?.count || '0', 10);
             if (initialCount > seq) seq = initialCount;
 
-            const initialPayment = feeStructure.initialPayment;
-            let remainingInitialPay = initialPayment && Number(initialPayment.amount) > 0 ? Number(initialPayment.amount) : 0;
-            const payMethod = initialPayment?.paymentMethod || 'Cash';
-            const payRef = initialPayment?.paymentReference || `ADM-${result.enrollmentNumber || result.studentId.slice(0, 8)}`;
+            let remainingInitialPay = initialPaymentAmount;
+            const payMethod = initialPaymentMethod;
+            const payRef = initialPaymentReference || `ADM-${result.enrollmentNumber || result.studentId.slice(0, 8)}`;
 
             const rawInstallments: Array<{ installmentNumber: number; dueDate: string; amount: number; designation?: string }> =
                 Array.isArray(feeStructure.installments) && feeStructure.installments.length > 0
@@ -1374,6 +1524,8 @@ export async function POST(req: NextRequest) {
             let enrollmentPlanId: string | null = null;
             if (createdEnrollmentId && authoritativeFinalFee > 0) {
                 const paymentMode = feeStructure.paymentType === 'installment' && installments.length > 1 ? 'installment' : 'one_time';
+                const planCourseFee = Math.round((authoritativeFinalFee + authoritativeDiscount) * 100) / 100;
+                const planNetFee = Math.max(0, Math.round((planCourseFee - authoritativeDiscount) * 100) / 100);
                 const [planRow] = await query<{ enrollment_plan_id: string }>(
                     `INSERT INTO billing.enrollment_fee_plans (
                         tenant_id, student_id, enrollment_id, template_plan_id, payment_mode, frequency,
@@ -1394,10 +1546,10 @@ export async function POST(req: NextRequest) {
                         paymentMode,
                         paymentMode === 'installment' ? 'custom' : null,
                         installments.length,
-                        authoritativeCourseFee,
+                        planCourseFee,
                         authoritativeDiscount,
-                        authoritativeFinalFee,
-                        resolvedPlan?.additionalHeadsTotal ?? 0,
+                        planNetFee,
+                        (resolvedPlan?.additionalHeadsTotal ?? 0) + authoritativeKitFee,
                         resolvedPlan ? JSON.stringify({
                             planId: resolvedPlan.planId,
                             planName: resolvedPlan.planName,
@@ -1469,11 +1621,35 @@ export async function POST(req: NextRequest) {
                     ]
                 );
 
-                if (invRows[0]?.invoice_id && (snapshottedSubjects.length > 0 || (resolvedPlan?.additionalHeads.length ?? 0) > 0)) {
-                    await recordSubjectInvoiceItems(
-                        { query }, context.tenantId, invRows[0].invoice_id, snapshottedSubjects, instAmount, authoritativeFinalFee,
-                        resolvedPlan ? { tuitionFeeHeadId: resolvedPlan.tuitionFeeHeadId, additionalHeads: resolvedPlan.additionalHeads } : undefined
-                    );
+                if (invRows[0]?.invoice_id) {
+                    const invId = invRows[0].invoice_id;
+                    let kitAllocatedOnInv = 0;
+                    if (idx === 0 && authoritativeKitFee > 0) {
+                        const existingKitItem = await query<{ item_id: string }>(
+                            `SELECT item_id FROM billing.invoice_items WHERE invoice_id = $1 AND description LIKE 'Welcome Kit:%' LIMIT 1`,
+                            [invId]
+                        );
+                        if (existingKitItem.length === 0) {
+                            kitAllocatedOnInv = Math.min(instAmount, authoritativeKitFee);
+                            if (kitAllocatedOnInv > 0) {
+                                await query(
+                                    `INSERT INTO billing.invoice_items (tenant_id, invoice_id, item_type, description, amount)
+                                     VALUES ($1, $2, 'fee_head', $3, $4)`,
+                                    [context.tenantId, invId, `Welcome Kit: ${wkTemplateName || 'Starter Kit'}`.slice(0, 250), kitAllocatedOnInv]
+                                );
+                                if (paidAmount >= kitAllocatedOnInv) {
+                                    wkFeeStatus = 'paid';
+                                }
+                            }
+                        }
+                    }
+                    const tuitionPortion = Math.max(0, Math.round((instAmount - kitAllocatedOnInv) * 100) / 100);
+                    if (tuitionPortion > 0 && (snapshottedSubjects.length > 0 || (resolvedPlan?.additionalHeads.length ?? 0) > 0)) {
+                        await recordSubjectInvoiceItems(
+                            { query }, context.tenantId, invId, snapshottedSubjects, tuitionPortion, baseCourseFinalFee,
+                            resolvedPlan ? { tuitionFeeHeadId: resolvedPlan.tuitionFeeHeadId, additionalHeads: resolvedPlan.additionalHeads } : undefined
+                        );
+                    }
                 }
 
                 // Less than the first installment was collected: the rest joins the remaining installments
@@ -1585,24 +1761,54 @@ export async function POST(req: NextRequest) {
             }
         }
 
-        let guardianCredentials: { name: string; email: string; password?: string } | null = null;
-        if (result?.studentId && guardian) {
-            if (guardian.mode === 'existing' && guardian.guardianId) {
-                await callFn('academics.fn_guardian_link_student', context.tenantId, guardian.guardianId, result.studentId, context.actorId);
-            } else if (guardian.firstName && guardian.lastName) {
-                const gFirstName = String(guardian.firstName).trim();
-                const gLastName = String(guardian.lastName).trim();
-                const gEmail = String(guardian.email).trim().toLowerCase();
-                const createdGuardian = await callFn<{ guardianId: string }>('academics.fn_guardian_create',
-                    context.tenantId, gFirstName, gLastName, guardian.relationship || 'Parent', formattedGuardianPhone || guardian.phone, gEmail, [result.studentId], context.actorId);
+        let guardianCredentials: { name: string; email: string; password: string | null; existingAccount: boolean } | null = null;
+        if (result?.studentId && existingGuardianId) {
+            await callFn('academics.fn_guardian_link_student', context.tenantId, existingGuardianId, result.studentId, context.actorId);
+        } else if (result?.studentId && newGuardian) {
+            const createdGuardian = await callFn<{ guardianId: string }>('academics.fn_guardian_create',
+                context.tenantId, newGuardian.firstName, newGuardian.lastName, newGuardian.relationship, formattedGuardianPhone, newGuardian.email, [result.studentId], context.actorId);
 
-                if (guardian.createLogin && createdGuardian?.guardianId) {
-                    const password = generatePassword();
-                    const login = await callFn<{ email: string }>('academics.fn_guardian_portal_enable',
-                        context.tenantId, createdGuardian.guardianId, hashPassword(password), context.actorId);
-                    guardianCredentials = { name: `${gFirstName} ${gLastName}`, email: login.email, password };
+            if (newGuardian.photo && createdGuardian?.guardianId) {
+                const [photoCol] = await query<{ found: number }>(
+                    `SELECT 1 AS found FROM information_schema.columns WHERE table_schema = 'academics' AND table_name = 'guardians' AND column_name = 'photo'`
+                );
+                if (photoCol) {
+                    await query(
+                        `UPDATE academics.guardians SET photo = $1 WHERE tenant_id = $2 AND guardian_id = $3`,
+                        [newGuardian.photo, context.tenantId, createdGuardian.guardianId]
+                    );
                 }
             }
+
+            if (guardian.createLogin && createdGuardian?.guardianId) {
+                const login = await enableGuardianLogin(context.tenantId, createdGuardian.guardianId, context.actorId);
+                guardianCredentials = { name: `${newGuardian.firstName} ${newGuardian.lastName}`, ...login };
+            }
+        }
+
+        if (result?.studentId) {
+            await query(
+                `UPDATE academics.students
+                 SET welcome_kit_selected = $1,
+                     welcome_kit_template_id = $2,
+                     welcome_kit_template_name = $3,
+                     welcome_kit_fee_mode = $4,
+                     welcome_kit_fee = $5,
+                     welcome_kit_fee_status = $6,
+                     welcome_kit_issue_status = $7
+                 WHERE student_id = $8 AND tenant_id = $9`,
+                [
+                    wkSelected,
+                    wkTemplateId,
+                    wkTemplateName,
+                    wkFeeMode,
+                    authoritativeKitFee,
+                    wkFeeStatus,
+                    wkIssueStatus,
+                    result.studentId,
+                    context.tenantId,
+                ]
+            );
         }
 
         if (result?.studentId && batchId) {
@@ -1611,8 +1817,44 @@ export async function POST(req: NextRequest) {
             });
         }
 
+        if (result?.studentId) {
+            const studentFullName = `${firstName} ${lastName}`.trim();
+            await emitNotification({
+                tenantId: context.tenantId,
+                branchId: branchId || context.restrictedBranchId || context.branchId || null,
+                batchId: batchId || null,
+                module: 'students',
+                eventType: 'student.registered',
+                title: 'New Student Registered',
+                message: `${studentFullName} (${result.enrollmentNumber || 'Enrolled'}) has been registered.`,
+                priority: 'normal',
+                entityType: 'student',
+                entityId: result.studentId,
+                link: '/dashboard/students',
+                createdBy: context.actorId,
+            });
+            if (wkSelected && wkIssueStatus === 'pending') {
+                await emitNotification({
+                    tenantId: context.tenantId,
+                    branchId: branchId || context.restrictedBranchId || context.branchId || null,
+                    module: 'welcome_kits',
+                    eventType: 'welcome_kit.pending',
+                    title: 'Welcome Kit Pending Issue',
+                    message: `Welcome kit${wkTemplateName ? ` (${wkTemplateName})` : ''} is pending issue for ${studentFullName}.`,
+                    priority: 'normal',
+                    entityType: 'welcome_kit',
+                    entityId: result.studentId,
+                    link: '/dashboard/welcome-kits',
+                    createdBy: context.actorId,
+                });
+            }
+        }
+
         return ok(context, { ...result, credentials: guardianCredentials }, 201);
     } catch (err) {
+        // Two saves racing for the same Student ID: the unique index decides, with a friendly message
+        const duplicate = v.conflictMessage(err, DUPLICATE_STUDENT_CODE);
+        if (duplicate) return problem(context, req, 409, 'Conflict', duplicate);
         return fail(err, context, req);
     }
 }
@@ -1633,16 +1875,38 @@ export async function PUT(req: NextRequest) {
         }
         if (body.batchId) await requireAssignedBatch(context, body.batchId, 'Choose a batch that is assigned to you.');
 
-        const firstName = String(body.firstName ?? '').trim();
-        const lastName = String(body.lastName ?? '').trim();
-        const email = String(body.email ?? '').trim().toLowerCase();
-        const phone = body.phone ? String(body.phone).trim() : null;
-        const status = body.status ? String(body.status).trim() : 'active';
-        const branchId = body.branchId || null;
-        const batchId = body.batchId || null;
-
-        if (!firstName || !lastName || !email) {
+        if (!String(body.firstName ?? '').trim() || !String(body.lastName ?? '').trim() || !String(body.email ?? '').trim()) {
             return problem(context, req, 400, 'Validation Error', 'First name, last name, and email are required fields.');
+        }
+        const [current] = await query<{ branch_id: string | null; first_name: string; last_name: string; email: string | null; photo: string | null }>(
+            `SELECT branch_id, first_name, last_name, email, profile->>'photo' AS photo FROM academics.students WHERE student_id = $1 AND tenant_id = $2`,
+            [v.uuid(studentId, 'Student'), context.tenantId]
+        );
+        if (!current) return problem(context, req, 404, 'Not Found', 'Student not found.');
+
+        // Same rules as registration. A value saved before these rules existed may stay as it is (only its length is checked),
+        // so an older record can still be edited without retyping it.
+        const keep = (value: unknown, stored: string | null) => stored !== null && String(value ?? '').trim() === stored.trim();
+        const firstName = keep(body.firstName, current.first_name) ? v.requiredText(body.firstName, 'First name', { max: 100 }) : personName(body.firstName, 'First name');
+        const lastName = keep(body.lastName, current.last_name) ? v.requiredText(body.lastName, 'Last name', { max: 100 }) : personName(body.lastName, 'Last name');
+        const email = keep(String(body.email ?? '').toLowerCase(), current.email?.toLowerCase() ?? null)
+            ? v.requiredText(String(body.email).toLowerCase(), 'Email address', { max: 254 })
+            : v.email(body.email, 'Email address') as string;
+        const rawPhone = body.phone ? String(body.phone).trim() : '';
+        // The edit form sends "+91 9876543210" without a separate country code
+        const phone = rawPhone ? formatMobile(rawPhone, body.countryCode ?? /^(\+\d{1,4})\s/.exec(rawPhone)?.[1]) : null;
+        const status = body.status ? String(body.status).trim() : 'active';
+        if (!STUDENT_STATUSES.includes(status)) {
+            return problem(context, req, 400, 'Validation Error', 'Status must be Active, On-Hold, Inquiry, Completed or Withdrawn.');
+        }
+        const branchId = body.branchId ? v.uuid(body.branchId, 'Branch') : null;
+        const batchId = body.batchId ? v.uuid(body.batchId, 'Batch') : null;
+
+        const photoInput = body.photo;
+        const cleanPhoto = typeof photoInput === 'string' && photoInput.trim() ? photoInput.trim() : null;
+        if (cleanPhoto && cleanPhoto !== current.photo) {
+            const photoError = photoProblem(cleanPhoto, true);
+            if (photoError) return problem(context, req, 400, 'Validation Error', photoError);
         }
 
         const rawStudentCode = body.enrollmentNumber || body.studentCode;
@@ -1661,14 +1925,62 @@ export async function PUT(req: NextRequest) {
             }
         }
 
+        // The same child twice, as at registration: same name and the same email or mobile as another student
+        {
+            const phoneDigits10 = (phone ?? '').replace(/\D/g, '').slice(-10);
+            const [dup] = await query<{ enrollment_number: string | null }>(
+                `SELECT enrollment_number FROM academics.students
+                 WHERE tenant_id = $1 AND student_id <> $6 AND lower(trim(first_name)) = lower($2) AND lower(trim(last_name)) = lower($3)
+                   AND (lower(email) = $4 OR ($5 <> '' AND right(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) = $5))
+                 LIMIT 1`,
+                [context.tenantId, firstName, lastName, email, phoneDigits10, studentId]);
+            if (dup) {
+                return problem(context, req, 409, 'Conflict', `${firstName} ${lastName} is already registered${dup.enrollment_number ? ` (${dup.enrollment_number})` : ''} with this email or mobile number.`);
+            }
+        }
+
         // Check if student is being transferred/migrated to another branch
-        const existingStudentRows = await query<{ branch_id: string }>(
-            `SELECT branch_id FROM academics.students WHERE student_id = $1 AND tenant_id = $2`,
-            [studentId, context.tenantId]
-        );
-        const oldBranchId = existingStudentRows[0]?.branch_id;
+        const oldBranchId = current.branch_id;
         const newBranchId = branchId || null;
         const isBranchSwitched = Boolean(newBranchId && oldBranchId && newBranchId !== oldBranchId);
+
+        // A new batch gets the same checks as action=add-course: the course and branch match, a free seat, and no second
+        // active enrollment in the course. Keeping the current batch needs none.
+        if (batchId) {
+            const [already] = await query(
+                `SELECT 1 FROM academics.enrollments WHERE tenant_id = $1 AND student_id = $2 AND batch_id = $3 AND status = ANY($4::text[])`,
+                [context.tenantId, studentId, batchId, ACTIVE_ENROLLMENT]);
+            if (!already) {
+                const [batch] = await query<{ name: string; course_id: string; branch_id: string | null; capacity: number; course_title: string; enrolled: number }>(
+                    `SELECT b.name, b.course_id, b.branch_id, b.capacity, c.title AS course_title,
+                            (SELECT COUNT(*) FROM academics.enrollments e WHERE e.batch_id = b.batch_id AND e.tenant_id = b.tenant_id AND e.status = ANY($3::text[]))::int AS enrolled
+                     FROM academics.batches b JOIN academics.courses c ON c.course_id = b.course_id
+                     WHERE b.batch_id = $1 AND b.tenant_id = $2`,
+                    [batchId, context.tenantId, ACTIVE_ENROLLMENT]);
+                if (!batch) return problem(context, req, 404, 'Not Found', 'Selected batch does not exist.');
+                if (body.courseId && body.courseId !== batch.course_id) {
+                    return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' belongs to a different course.`);
+                }
+                const studentBranch = newBranchId ?? oldBranchId;
+                if (studentBranch && batch.branch_id && batch.branch_id !== studentBranch) {
+                    return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' does not belong to the student's branch.`);
+                }
+                const capacity = Number(batch.capacity) || 25;
+                if (capacity > 0 && batch.enrolled >= capacity) {
+                    return problem(context, req, 400, 'Batch Full', `Selected batch '${batch.name}' has reached its maximum capacity (${batch.enrolled}/${capacity} seats).`);
+                }
+                // Enrollments in the old branch are closed below when the branch changes, so they do not count
+                const [dup] = await query<{ batch_name: string }>(
+                    `SELECT b.name AS batch_name FROM academics.enrollments e JOIN academics.batches b ON b.batch_id = e.batch_id
+                     WHERE e.tenant_id = $1 AND e.student_id = $2 AND b.course_id = $3 AND e.status = ANY($4::text[])
+                       AND ($5::uuid IS NULL OR b.branch_id = $5)
+                     LIMIT 1`,
+                    [context.tenantId, studentId, batch.course_id, ACTIVE_ENROLLMENT, isBranchSwitched ? newBranchId : null]);
+                if (dup) {
+                    return problem(context, req, 409, 'Conflict', `Student is already actively enrolled in this course ("${batch.course_title}") in batch "${dup.batch_name}". Use Transfer Course to move them to another batch.`);
+                }
+            }
+        }
 
         // Update student record with tenant scoping
         const updateRes = await query<{
@@ -1697,15 +2009,17 @@ export async function PUT(req: NextRequest) {
         if (updateRes.length === 0) {
             return problem(context, req, 404, 'Not Found', 'Student not found.');
         }
+        // A withdrawn student leaves their batches: no capacity, roll call, marks or ID card any more (QA BUG-A-02/P-06)
+        if (status === 'withdrawn') {
+            await query(
+                `UPDATE academics.enrollments SET status = 'dropped'
+                 WHERE tenant_id = $1 AND student_id = $2 AND status NOT IN ('cancelled', 'rejected', 'expired', 'transferred', 'dropped', 'completed')`,
+                [context.tenantId, studentId]);
+        }
 
-        // Update or remove profile photo if provided
-        const photo = body.photo;
-        if (photo !== undefined) {
-            const cleanPhoto = typeof photo === 'string' && photo.trim() ? photo.trim() : null;
+        // Update or remove profile photo if provided (checked above, before anything was saved)
+        if (photoInput !== undefined) {
             if (cleanPhoto) {
-                if (!/^data:image\/(png|jpeg|webp|jpg);base64,/.test(cleanPhoto) && !cleanPhoto.startsWith('http')) {
-                    return problem(context, req, 400, 'Validation Error', 'Student photo must be a valid base64-encoded image or image URL.');
-                }
                 await query(
                     `UPDATE academics.students
                      SET profile = jsonb_set(COALESCE(profile, '{}'::jsonb), '{photo}', $1::jsonb)
@@ -1748,7 +2062,12 @@ export async function PUT(req: NextRequest) {
         }
 
         // If batchId is specified, enroll or update student batch enrollment
-        if (batchId) {
+        let assignedBatch: { batchName: string; programName: string | null } | null = null;
+        if (batchId && status !== 'withdrawn') { // a withdrawn student is not put back into a batch (QA BUG-A-02)
+            const [already] = await query<{ found: number }>(
+                `SELECT 1 AS found FROM academics.enrollments WHERE tenant_id = $1 AND student_id = $2 AND batch_id = $3 AND status = 'enrolled'`,
+                [context.tenantId, studentId, batchId]);
+            if (!already) assignedBatch = await batchLabels(context.tenantId, batchId);
             await query(
                 `INSERT INTO academics.enrollments (tenant_id, student_id, batch_id, status)
                  VALUES ($1, $2, $3, 'enrolled')
@@ -1836,7 +2155,7 @@ export async function PUT(req: NextRequest) {
 
                 const effectiveBatchId = batchId || (
                     await query<{ batch_id: string }>(
-                        `SELECT batch_id FROM academics.enrollments WHERE student_id = $1 AND status = 'enrolled' LIMIT 1`,
+                        `SELECT batch_id FROM academics.enrollments WHERE student_id = $1 AND status IN ('enrolled', 'confirmed', 'active', 'approved') LIMIT 1`,
                         [studentId]
                     )
                 )[0]?.batch_id;
@@ -1936,7 +2255,181 @@ export async function PUT(req: NextRequest) {
             console.error('ID card sync after student update failed:', err);
         });
 
+        await emitNotification({
+            tenantId: context.tenantId,
+            branchId: branchId || context.restrictedBranchId || context.branchId || null,
+            batchId: batchId || null,
+            module: 'students',
+            // A new batch is the news; otherwise it is a profile update
+            eventType: assignedBatch ? 'student.batch_assigned' : 'student.updated',
+            title: assignedBatch ? 'Student assigned to a batch' : 'Student Profile Updated',
+            message: assignedBatch
+                ? `${firstName} ${lastName} has been assigned to ${assignedBatch.batchName}${assignedBatch.programName ? ` (${assignedBatch.programName})` : ''}.`
+                : `Profile for ${firstName} ${lastName} was updated.`,
+            priority: assignedBatch ? 'normal' : 'low',
+            entityType: 'student',
+            entityId: studentId,
+            link: `/dashboard/students?focus=${studentId}`,
+            createdBy: context.actorId,
+        });
+
         return ok(context, { success: true, student: updateRes[0] });
+    } catch (err) {
+        // Two saves racing for the same Student ID: the unique index decides, with a friendly message
+        const duplicate = v.conflictMessage(err, DUPLICATE_STUDENT_CODE);
+        if (duplicate) return problem(context, req, 409, 'Conflict', duplicate);
+        return fail(err, context, req);
+    }
+}
+
+export async function PATCH(req: NextRequest) {
+    const context = await authorize(req, 'students.write');
+    if (context instanceof Response) return context;
+    try {
+        const body = await req.json();
+        const studentId = String(body.studentId ?? '').trim();
+        if (!studentId) {
+            return problem(context, req, 400, 'Validation Error', 'Student ID is required.');
+        }
+        await requireStudentInScope(context, studentId);
+
+        const action = String(body.action ?? 'updateWelcomeKit');
+        const currentRows = await query<{
+            welcome_kit_selected: boolean;
+            welcome_kit_template_id: string | null;
+            welcome_kit_template_name: string | null;
+            welcome_kit_fee_mode: string | null;
+            welcome_kit_fee: string;
+            welcome_kit_fee_status: string;
+            welcome_kit_issue_status: string;
+        }>(
+            `SELECT welcome_kit_selected, welcome_kit_template_id, welcome_kit_template_name,
+                    welcome_kit_fee_mode, welcome_kit_fee::text, welcome_kit_fee_status, welcome_kit_issue_status
+             FROM academics.students WHERE student_id = $1 AND tenant_id = $2`,
+            [studentId, context.tenantId]
+        );
+        if (currentRows.length === 0) {
+            return problem(context, req, 404, 'Not Found', 'Student not found.');
+        }
+        const current = currentRows[0];
+
+        if (action === 'updateWelcomeKitIssue') {
+            const rawStatus = String(body.issueStatus ?? 'pending');
+            const normalized = rawStatus === 'Fully Issued' || rawStatus === 'fully_issued'
+                ? 'fully_issued'
+                : rawStatus === 'Partially Issued' || rawStatus === 'partially_issued'
+                    ? 'partially_issued'
+                    : 'pending';
+            const tplId = body.templateId ? String(body.templateId).trim().slice(0, 120) : current.welcome_kit_template_id;
+            const tplName = body.templateName ? String(body.templateName).trim().slice(0, 200) : current.welcome_kit_template_name;
+            await query(
+                `UPDATE academics.students
+                 SET welcome_kit_selected = TRUE,
+                     welcome_kit_template_id = COALESCE($1, welcome_kit_template_id),
+                     welcome_kit_template_name = COALESCE($2, welcome_kit_template_name),
+                     welcome_kit_issue_status = $3,
+                     updated_at = clock_timestamp()
+                 WHERE student_id = $4 AND tenant_id = $5`,
+                [tplId, tplName, normalized, studentId, context.tenantId]
+            );
+            return ok(context, { success: true, issueStatus: normalized });
+        }
+
+        // action === 'updateWelcomeKit'
+        if (current.welcome_kit_issue_status === 'partially_issued' || current.welcome_kit_issue_status === 'fully_issued') {
+            return problem(context, req, 400, 'Conflict', 'Cannot change Welcome Kit selection after kit items have already been issued.');
+        }
+
+        const selected = Boolean(body.selected);
+        if (!selected) {
+            if (current.welcome_kit_fee_status === 'paid') {
+                return problem(context, req, 400, 'Conflict', 'Cannot remove Welcome Kit after its fee has already been paid.');
+            }
+            // Cancel only unpaid standalone Welcome Kit invoices; preserve paid/course invoices
+            await query(
+                `UPDATE billing.invoices
+                 SET status = 'cancelled'
+                 WHERE tenant_id = $1 AND student_id = $2
+                   AND designation LIKE 'Welcome Kit:%'
+                   AND COALESCE(paid_amount, 0) = 0
+                   AND status IN ('pending', 'overdue')`,
+                [context.tenantId, studentId]
+            );
+            await query(
+                `UPDATE academics.students
+                 SET welcome_kit_selected = FALSE,
+                     welcome_kit_template_id = NULL,
+                     welcome_kit_template_name = NULL,
+                     welcome_kit_fee_mode = NULL,
+                     welcome_kit_fee = 0,
+                     welcome_kit_fee_status = 'none',
+                     welcome_kit_issue_status = 'not_applicable',
+                     updated_at = clock_timestamp()
+                 WHERE student_id = $1 AND tenant_id = $2`,
+                [studentId, context.tenantId]
+            );
+            return ok(context, { success: true, selected: false, feeStatus: 'none', issueStatus: 'not_applicable' });
+        }
+
+        const tplId = body.templateId ? String(body.templateId).trim().slice(0, 120) : null;
+        const tplName = body.templateName ? String(body.templateName).trim().slice(0, 200) : 'Welcome Kit';
+        const feeMode = body.kitFeeMode === 'Charged separately' ? 'Charged separately' : 'Included in fee';
+        const kitFee = feeMode === 'Charged separately' ? kitFeeOf(body.kitFee) : 0;
+
+        let nextFeeStatus = feeMode === 'Included in fee' || kitFee <= 0 ? 'included' : 'pending';
+        if (kitFee > 0) {
+            // Duplicate-charge guard: check if an active Welcome Kit line item already exists
+            const existingKitCharge = await query<{ invoice_id: string; status: string }>(
+                `SELECT i.invoice_id, i.status
+                 FROM billing.invoice_items it
+                 JOIN billing.invoices i ON i.invoice_id = it.invoice_id
+                 WHERE i.tenant_id = $1 AND i.student_id = $2
+                   AND it.description LIKE 'Welcome Kit:%'
+                   AND i.status <> 'cancelled'
+                 LIMIT 1`,
+                [context.tenantId, studentId]
+            );
+            if (existingKitCharge.length > 0) {
+                nextFeeStatus = existingKitCharge[0].status === 'paid' ? 'paid' : 'pending';
+            } else {
+                const now = new Date();
+                const yyyymm = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
+                const period = now.toLocaleString('en-US', { month: 'short', year: 'numeric' });
+                const invNo = `INV-${yyyymm}-WK-${Date.now().toString().slice(-4)}`;
+                const [inv] = await query<{ invoice_id: string }>(
+                    `INSERT INTO billing.invoices (
+                        tenant_id, invoice_number, student_id, billing_period,
+                        subtotal_amount, total_amount, paid_amount, balance_amount,
+                        due_date, status, designation, idempotency_key
+                    ) VALUES (
+                        $1, $2, $3, $4, $5, $5, 0, $5, CURRENT_DATE + 7, 'pending', $6, $7
+                    ) RETURNING invoice_id`,
+                    [context.tenantId, invNo, studentId, period, kitFee, `Welcome Kit: ${tplName}`.slice(0, 250), `welcome-kit-${studentId}-${Date.now()}`]
+                );
+                if (inv?.invoice_id) {
+                    await query(
+                        `INSERT INTO billing.invoice_items (tenant_id, invoice_id, item_type, description, amount)
+                         VALUES ($1, $2, 'fee_head', $3, $4)`,
+                        [context.tenantId, inv.invoice_id, `Welcome Kit: ${tplName}`.slice(0, 250), kitFee]
+                    );
+                }
+            }
+        }
+
+        await query(
+            `UPDATE academics.students
+             SET welcome_kit_selected = TRUE,
+                 welcome_kit_template_id = $1,
+                 welcome_kit_template_name = $2,
+                 welcome_kit_fee_mode = $3,
+                 welcome_kit_fee = $4,
+                 welcome_kit_fee_status = $5,
+                 welcome_kit_issue_status = 'pending',
+                 updated_at = clock_timestamp()
+             WHERE student_id = $6 AND tenant_id = $7`,
+            [tplId, tplName, feeMode, kitFee, nextFeeStatus, studentId, context.tenantId]
+        );
+        return ok(context, { success: true, selected: true, feeStatus: nextFeeStatus, issueStatus: 'pending' });
     } catch (err) {
         return fail(err, context, req);
     }

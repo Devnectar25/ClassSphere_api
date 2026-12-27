@@ -306,7 +306,7 @@ AS $$
         'subjects', (SELECT jsonb_agg(jsonb_build_object('name', s.name, 'max_marks', x.max_marks) ORDER BY s.sort_order, s.name)
                      FROM academics.test_subjects x JOIN academics.course_subjects s ON s.subject_id = x.subject_id
                      WHERE x.test_id = t.test_id),
-        'class_size', (SELECT COUNT(*) FROM academics.enrollments e WHERE e.batch_id = b.batch_id AND e.status = 'enrolled'),
+        'class_size', (SELECT COUNT(*) FROM academics.enrollments e WHERE e.batch_id = b.batch_id AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')),
         'graded', (SELECT COUNT(DISTINCT r.student_id) FROM academics.test_results r WHERE r.test_id = t.test_id)
     ) ORDER BY t.test_date DESC, t.created_at DESC), '[]'::jsonb)
     FROM academics.tests t

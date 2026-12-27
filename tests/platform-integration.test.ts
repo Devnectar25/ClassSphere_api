@@ -106,14 +106,13 @@ test('PLT-006 & PLT-007: Stored Functions & Multi-Tenant Isolation', async (t) =
         assert.equal(searchBeta.students[0].firstName, 'Benjamin');
     });
 
-    await t.test('entitlement check enforces plan tier quotas', async () => {
-        const entAlpha = await callFn<{ planTier: string; maximum: number }>('tenant.fn_entitlement_check', tenantAlpha.tenantId, 'branches');
-        const entBeta = await callFn<{ planTier: string; maximum: number }>('tenant.fn_entitlement_check', tenantBeta.tenantId, 'branches');
-
-        assert.equal(entAlpha.planTier, 'Starter');
-        assert.equal(entAlpha.maximum, 1);
-        assert.equal(entBeta.planTier, 'Enterprise');
-        assert.equal(entBeta.maximum, 25);
+    await t.test('academies are free: usage is counted but never limited', async () => {
+        for (const tenant of [tenantAlpha, tenantBeta]) {
+            const branches = await callFn<{ allowed: boolean; current: number; maximum: number | null }>('tenant.fn_entitlement_check', tenant.tenantId, 'branches');
+            const seats = await callFn<{ allowed: boolean; current: number; maximum: number | null }>('tenant.fn_entitlement_check', tenant.tenantId, 'seats');
+            assert.deepEqual([branches.allowed, branches.maximum, seats.allowed, seats.maximum], [true, null, true, null]);
+            assert.ok(branches.current >= 1);
+        }
     });
 
     await t.test('attendance stored function marks batch records and records audit', async () => {

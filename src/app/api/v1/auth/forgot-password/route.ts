@@ -1,24 +1,22 @@
-import { randomInt } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import { signResetChallenge } from '@/lib/auth';
+import { hashPassword, signResetChallenge } from '@/lib/auth';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 import { findUser } from '@/lib/api/session';
+import { clientIp, hit, tooMany } from '@/lib/api/rate-limit';
+import { isEmailConfigured, sendMail } from '@/lib/mailer';
 
 const OTP_TTL_SECONDS = 5 * 60;
-
-function maskIdentifier(identifier: string): string {
-    if (identifier.includes('@')) {
-        const [local, domain] = identifier.split('@');
-        const visible = local.length <= 2 ? local[0] ?? '*' : `${local.slice(0, 2)}***`;
-        return `${visible}@${domain}`;
-    }
-    const digits = identifier.replace(/\D/g, '');
-    return `******${digits.slice(-4)}`;
-}
+const WINDOW_MS = 15 * 60 * 1000;
+/** Shows the code on the page instead of emailing it: local development only, never in production. */
+const DEMO_OTP = process.env.AUTH_DEMO_OTP === 'true' && process.env.NODE_ENV !== 'production';
+// A placeholder hash so unknown accounts get a challenge that looks exactly like a real one
+const UNKNOWN_ACCOUNT_HASH = hashPassword(randomUUID());
 
 /**
- * Initiates a password reset: validates the email or 10-digit mobile number, confirms the
- * account exists and is active, and issues a short-lived signed OTP reset challenge.
+ * Starts a password reset: emails a 6-digit code to the account's email address and returns a signed, short-lived,
+ * single-use challenge. The answer is the same whether or not the account exists, so the endpoint cannot be used to
+ * discover accounts, and requests are rate-limited per identifier and per client.
  */
 export async function POST(req: NextRequest) {
     const correlationId = crypto.randomUUID();
@@ -27,7 +25,7 @@ export async function POST(req: NextRequest) {
 
     try {
         const body = await req.json();
-        const identifier = String(body.identifier ?? '').trim();
+        const identifier = String(body.identifier ?? '').trim().toLowerCase();
 
         if (!identifier) {
             return fail(400, 'Validation Error', 'Email or mobile number is required.');
@@ -41,25 +39,37 @@ export async function POST(req: NextRequest) {
             return fail(400, 'Validation Error', 'Enter a valid 10-digit mobile number or email address.');
         }
 
-        const user = await findUser(identifier, null);
-        if (!user) {
-            return fail(404, 'Account Not Found', 'No account found with this email or mobile number.');
-        }
-        if (!user.isActive) {
-            return fail(403, 'Account Inactive', 'This account is inactive. Please contact your administrator.');
-        }
+        const wait = Math.max(hit(`forgot:id:${identifier}`, 3, WINDOW_MS), hit(`forgot:ip:${clientIp(req)}`, 20, WINDOW_MS));
+        if (wait) return tooMany(wait, correlationId, req.nextUrl.pathname);
 
         const otp = String(randomInt(100000, 1000000));
-        const resetToken = signResetChallenge(user.userId, otp, OTP_TTL_SECONDS);
+        const user = await findUser(identifier, null);
+        const deliverable = Boolean(user && user.isActive && !user.isSuspended);
+        // Unknown or inactive accounts get an identical-looking challenge that can never be completed
+        const resetToken = deliverable && user
+            ? signResetChallenge(user.userId, otp, OTP_TTL_SECONDS, user.passwordHash)
+            : signResetChallenge(randomUUID(), String(randomInt(100000, 1000000)), OTP_TTL_SECONDS, UNKNOWN_ACCOUNT_HASH);
+
+        // The code goes only to the account's own email address. It is never part of this response: whoever can read
+        // the response could otherwise reset any account (QA F7-01).
+        if (deliverable && user?.email && isEmailConfigured() && !DEMO_OTP) {
+            await sendMail({
+                to: user.email,
+                subject: 'Your ClassSphere password reset code',
+                text: [`Your password reset code is ${otp}.`, '', `It expires in ${OTP_TTL_SECONDS / 60} minutes.`,
+                    'If you did not ask to reset your password, ignore this email: your password stays the same.'].join('\n'),
+            }).catch(err => console.error(`[${correlationId}] reset email failed`, err));
+        }
 
         return NextResponse.json({
             success: true,
             data: {
                 resetToken,
                 expiresInSeconds: OTP_TTL_SECONDS,
-                maskedTarget: maskIdentifier(identifier),
-                // Demo mode: no SMS/email gateway is wired yet, so return the OTP like registration does
-                demoOtp: otp,
+                maskedTarget: identifier,
+                // The same words whether or not the account exists, has an email, or the email could be sent
+                message: 'If an account with an email address matches, a 6-digit code has been sent to that email. Accounts with only a mobile number: ask your academy administrator to reset your password.',
+                ...(deliverable && DEMO_OTP ? { demoOtp: otp } : {}),
             },
             correlationId,
         });
@@ -69,4 +79,3 @@ export async function POST(req: NextRequest) {
         return fail(500, 'Internal Server Error', 'An unexpected error occurred.');
     }
 }
-
