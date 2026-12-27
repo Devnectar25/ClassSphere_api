@@ -4,6 +4,7 @@ import { ping } from '@/lib/db/db';
 /**
  * Service Health & Readiness Probe
  * Traceability: TDD Section 9.2, 20; PLT-002
+ * Public and read-only: used by uptime checks and deployments; returns no academy data.
  */
 export async function GET() {
     let database = 'Healthy';
