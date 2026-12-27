@@ -92,6 +92,7 @@ export interface SessionClaims {
     bid: string | null;   // branch scope; null = all branches
     pa: boolean;          // platform administrator
     exp: number;          // expiry, epoch seconds
+    iat?: number;         // issued at, epoch milliseconds (tokens since 2026-12-24; used to end sessions after a password reset)
 }
 
 const SESSION_HOURS = 12;
@@ -118,8 +119,9 @@ function secret() {
 
 const sign = (payload: string) => createHmac('sha256', secret()).update(payload).digest('base64url');
 
-export function signToken(claims: Omit<SessionClaims, 'exp'>) {
-    const payload = Buffer.from(JSON.stringify({ ...claims, exp: Math.floor(Date.now() / 1000) + SESSION_HOURS * 3600 })).toString('base64url');
+export function signToken(claims: Omit<SessionClaims, 'exp' | 'iat'>) {
+    const now = Date.now();
+    const payload = Buffer.from(JSON.stringify({ ...claims, iat: now, exp: Math.floor(now / 1000) + SESSION_HOURS * 3600 })).toString('base64url');
     return `${payload}.${sign(payload)}`;
 }
 

@@ -37,8 +37,9 @@ export interface ExpenseInput {
 
 /** Validates an expense payload (all rules repeated from the UI). */
 export async function readExpense(context: RequestContext, body: Record<string, unknown>): Promise<ExpenseInput> {
-    const category = v.requiredText(body.category, 'Category', { max: 60 });
-    if (!(EXPENSE_CATEGORIES as readonly string[]).includes(category)) v.invalid(`Category must be one of: ${EXPENSE_CATEGORIES.join(', ')}.`);
+    // A standard category, or one typed in ("Other"); a typed name matching a standard one is stored under the standard name
+    const typed = v.requiredText(body.category, 'Category', { min: 2, max: 60 }) as string;
+    const category = EXPENSE_CATEGORIES.find(c => c.toLowerCase() === typed.toLowerCase()) ?? typed;
     const title = v.requiredText(body.title, 'Description', { min: 2, max: 160 });
     const amount = v.num(body.amount, 'Amount', { min: 0.01, max: 99_999_999 }) as number;
     if (!hasTwoDecimals(amount)) v.invalid('Amount can have at most 2 decimal places.');
@@ -141,11 +142,14 @@ export async function listExpenses(context: RequestContext, f: ExpenseFilters) {
                 COALESCE(SUM(e.amount) FILTER (WHERE date_trunc('year', e.expense_date) = date_trunc('year', $6::date)), 0)::float AS this_year
          FROM billing.expenses e WHERE ${scope} AND NOT e.is_void`,
         [...scopeParams, today]);
+    // Typed categories already in use, so they can be filtered on and picked again
+    const custom = await query<{ category: string }>(
+        `SELECT DISTINCT category FROM billing.expenses WHERE tenant_id = $1 AND NOT is_void AND NOT (category = ANY($2::text[])) ORDER BY category`, [context.tenantId, [...EXPENSE_CATEGORIES]]);
     const filteredTotal = byCategory.reduce((sum, c) => sum + Number(c.total), 0);
     return {
         expenses: rows,
         summary: { total: Math.round(filteredTotal * 100) / 100, count: byCategory.reduce((n, c) => n + c.count, 0), byCategory, byMonth: fillMonths(byMonth, f.from, f.to ?? (f.from ? today : null)),
             thisMonth: totals.this_month, lastMonth: totals.last_month, thisYear: totals.this_year },
-        categories: EXPENSE_CATEGORIES, paymentMethods: PAYMENT_METHODS,
+        categories: [...EXPENSE_CATEGORIES, ...custom.map(c => c.category)], paymentMethods: PAYMENT_METHODS,
     };
 }

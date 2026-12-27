@@ -3,6 +3,8 @@ import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { verifyManualPayment } from '@/lib/billing/fee-installments';
 import { query } from '@/lib/db/db';
+import { requireStudentInScope } from '@/lib/api/scope';
+import { UUID } from '@/lib/api/validate';
 import { notifyGuardians } from '@/lib/notifications/service';
 
 /**
@@ -19,6 +21,11 @@ export async function POST(req: NextRequest) {
         if (!paymentId) {
             return problem(context, req, 400, 'Validation Error', 'paymentId is required.');
         }
+        // Only payments of students this user may work with (QA BUG-R-05: a branch manager rejected another branch's declaration)
+        if (!UUID.test(paymentId)) return problem(context, req, 400, 'Validation Error', 'paymentId is not a valid id.');
+        const [target] = await query<{ student_id: string | null }>(`SELECT student_id FROM billing.payments WHERE payment_id = $1 AND tenant_id = $2`, [paymentId, context.tenantId]);
+        if (!target) return problem(context, req, 404, 'Not Found', 'Payment not found.');
+        if (target.student_id) await requireStudentInScope(context, target.student_id);
         const decision = body.decision === 'reject' ? 'reject' : 'verify';
         const reason = body.reason ? String(body.reason).trim() || null : null;
         const result = await verifyManualPayment({ tenantId: context.tenantId, paymentId, decision, reason, actorId: context.actorId });

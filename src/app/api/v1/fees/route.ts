@@ -4,6 +4,7 @@ import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { staffScope } from '@/lib/api/scope';
 import { writeAudit } from '@/lib/billing/credit-ledger';
+import * as v from '@/lib/api/validate';
 
 const VALID_FEE_TYPES = new Set(['one-time', 'recurring', 'fixed']);
 const VALID_FREQUENCIES = new Set(['one-time', 'once', 'monthly', 'quarterly', 'half-yearly', 'yearly', 'term', 'annual', 'per-exam']);
@@ -11,6 +12,71 @@ const VALID_SUBJECT_APPLICABILITY = new Set(['all_subjects', 'selected_subjects'
 const VALID_PAYMENT_MODES = new Set(['one_time', 'installment']);
 const VALID_INSTALLMENT_FREQS = new Set(['monthly', 'every_2_months', 'quarterly', 'half-yearly', 'yearly', 'custom']);
 const NIL_UUID = '00000000-0000-0000-0000-000000000000';
+// Plan item amounts are NUMERIC(10,2)
+const MAX_MONEY = 99_999_999.99;
+const FEE_HEAD_CODE = /^[A-Z0-9-]{2,20}$/;
+const DUPLICATE_CODE = { fee_heads_tenant_id_code_key: 'A fee head with this code already exists. Choose a different code.' };
+
+/** A money value with at most 2 decimals: the columns are NUMERIC(…,2), so extra decimals would be rounded silently. */
+function money(value: unknown, label: string, opts: { min: number; max?: number }): number {
+    const n = v.num(value, label, { min: opts.min, max: opts.max ?? MAX_MONEY }) as number;
+    if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-6) v.invalid(`${label} can have at most 2 decimal places.`);
+    return n;
+}
+
+/** Fee plan line items: at least one fee head, each once, each with an amount above zero. */
+function planItems(items: unknown): Array<{ feeHeadId: string; amount: number }> {
+    if (!Array.isArray(items) || items.length === 0) v.invalid('Add at least one fee head with an amount greater than zero.');
+    if (items.length > 100) v.invalid('A fee plan can have at most 100 fee heads.');
+    const seen = new Set<string>();
+    return items.map((it: { feeHeadId?: unknown; amount?: unknown } | null) => {
+        const feeHeadId = (v.uuid(it?.feeHeadId, 'Fee head') as string).toLowerCase();
+        if (seen.has(feeHeadId)) v.invalid('Each fee head can be added to a plan only once.');
+        seen.add(feeHeadId);
+        return { feeHeadId, amount: money(it?.amount, 'Fee head amount', { min: 0.01 }) };
+    });
+}
+
+/** Shared fee head fields of create and update. `keepCode` lets an existing record keep a code made before the format rule. */
+function feeHeadFields(body: Record<string, unknown>, keepCode?: string | null) {
+    const name = v.requiredText(body.name, 'Fee head name', { min: 2, max: 150 });
+    const code = String(body.code ?? '').trim().toUpperCase();
+    if (!code) v.invalid('Fee head code is required.');
+    if (code !== keepCode && !FEE_HEAD_CODE.test(code)) v.invalid('Fee head code must be 2–20 characters: letters, numbers and hyphens only.');
+    const description = v.text(body.description, 'Description', { max: 500, optional: true });
+    const branchIds = body.branchIds;
+    if (branchIds !== undefined && branchIds !== null && !Array.isArray(branchIds)) v.invalid('Branches must be a list.');
+    const cleanBranches: string[] | null = Array.isArray(branchIds) && branchIds.length > 0
+        ? [...new Set(branchIds.map(b => (v.uuid(b, 'Branch') as string).toLowerCase()))]
+        : null;
+    return { name, code, description, cleanBranches };
+}
+
+/** Discount of a fee plan. Out-of-range values are refused, not clamped. A flat discount may not exceed the plan total. */
+function planDiscount(body: Record<string, unknown>, subtotal: number) {
+    const type = body.discountType === 'flat' ? 'flat' : 'percent';
+    const percent = type === 'percent' && body.discountPercent !== undefined && body.discountPercent !== null && body.discountPercent !== ''
+        ? money(body.discountPercent, 'Discount percentage', { min: 0, max: 100 }) : 0;
+    const amount = type === 'flat' && body.discountAmount !== undefined && body.discountAmount !== null && body.discountAmount !== ''
+        ? money(body.discountAmount, 'Discount amount', { min: 0 }) : 0;
+    if (amount > subtotal) v.invalid('Discount amount cannot be more than the plan total.');
+    return { type, percent, amount };
+}
+
+/** Installment count (2–36 whole) and due day (1–28 whole); empty values fall back to the given defaults. */
+function planSchedule(installmentCount: unknown, dueDayOfMonth: unknown, defaults: { count: number; dueDay: number | null }) {
+    const empty = (x: unknown) => x === undefined || x === null || x === '';
+    const count = empty(installmentCount) ? defaults.count : v.num(installmentCount, 'Installment count', { min: 2, max: 36, integer: true }) as number;
+    const dueDay = empty(dueDayOfMonth) ? defaults.dueDay : v.num(dueDayOfMonth, 'Due day of month', { min: 1, max: 28, integer: true }) as number;
+    return { count, dueDay };
+}
+
+function planDates(start: unknown, end: unknown) {
+    const s = v.date(start, 'Effective start date', { optional: true });
+    const e = v.date(end, 'Effective end date', { optional: true });
+    if (s && e && e < s) v.invalid('Effective end date must be on or after the start date.');
+    return { start: s, end: e };
+}
 
 async function checkPlanConflict(
     tenantId: string,
@@ -116,18 +182,38 @@ export async function GET(req: NextRequest) {
 /**
  * Create a Fee Head or Fee Plan
  */
+/**
+ * Branch-restricted users (Branch Managers) may manage only their own branch's fee plans. Fee heads are academy-wide
+ * settings, so only academy-wide users change them (QA BUG-R-06). Returns a problem message, or null when allowed.
+ */
+async function feeBranchProblem(context: { tenantId: string; restrictedBranchId?: string | null }, body: Record<string, unknown>, kind: 'create' | 'update'): Promise<string | null> {
+    const branch = context.restrictedBranchId;
+    if (!branch) return null;
+    const isHead = body.type === 'fee_head' || body.action === 'toggle_fee_head' || Boolean(body.feeHeadId) || (kind === 'create' && Boolean(body.code) && !body.items);
+    if (isHead) return 'Fee heads apply to the whole academy. Ask an academy administrator or Finance to change them.';
+    if (kind === 'create' && (body.branchId || null) !== branch) return 'You can only create fee plans for your own branch.';
+    if (kind === 'update') {
+        if (body.planId) {
+            const [plan] = await query<{ branch_id: string | null }>(`SELECT branch_id FROM billing.fee_plans WHERE plan_id::text = $1 AND tenant_id = $2`, [String(body.planId), context.tenantId]);
+            if (plan && plan.branch_id !== branch) return 'This fee plan belongs to another branch or to the whole academy.';
+        }
+        if (body.branchId !== undefined && (body.branchId || null) !== branch) return 'You can only move fee plans within your own branch.';
+    }
+    return null;
+}
+
 export async function POST(req: NextRequest) {
     const context = await authorize(req, 'billing.write');
     if (context instanceof Response) return context;
     try {
         const body = await req.json();
+        const branchProblem = await feeBranchProblem(context, body ?? {}, 'create');
+        if (branchProblem) return problem(context, req, 403, 'Forbidden', branchProblem);
 
         // 1. Fee Head creation
         if (body.type === 'fee_head' || (body.code && !body.items)) {
-            const { code, name, description, feeType, frequency, isActive, branchIds } = body;
-            if (!code?.trim() || !name?.trim()) {
-                return problem(context, req, 400, 'Validation Error', 'Fee head code and name are required.');
-            }
+            const { feeType, frequency, isActive } = body;
+            const { name, code, description, cleanBranches } = feeHeadFields(body);
             const normalizedType = String(feeType || 'fixed').toLowerCase();
             const normalizedFreq = String(frequency || 'one-time').toLowerCase();
             if (!VALID_FEE_TYPES.has(normalizedType)) {
@@ -136,9 +222,6 @@ export async function POST(req: NextRequest) {
             if (!VALID_FREQUENCIES.has(normalizedFreq)) {
                 return problem(context, req, 400, 'Validation Error', `Invalid frequency '${frequency}'.`);
             }
-            const cleanBranches: string[] | null = Array.isArray(branchIds) && branchIds.length > 0
-                ? [...new Set(branchIds.map(String).filter(Boolean))]
-                : null;
             if (cleanBranches) {
                 const found = await query(`SELECT branch_id FROM tenant.branches WHERE tenant_id = $1 AND branch_id = ANY($2::uuid[])`, [context.tenantId, cleanBranches]);
                 if (found.length !== cleanBranches.length) {
@@ -148,8 +231,8 @@ export async function POST(req: NextRequest) {
 
             const result = await callFn<{ success: boolean; feeHeadId: string }>('billing.fn_fee_head_create',
                 context.tenantId,
-                code.trim().toUpperCase(),
-                name.trim(),
+                code,
+                name,
                 normalizedFreq,
                 isActive ?? true,
                 context.actorId
@@ -157,7 +240,7 @@ export async function POST(req: NextRequest) {
             if (result?.feeHeadId) {
                 await query(
                     `UPDATE billing.fee_heads SET description = $1, fee_type = $2, branch_ids = $3::uuid[] WHERE fee_head_id = $4 AND tenant_id = $5`,
-                    [description?.trim() || null, normalizedType, cleanBranches, result.feeHeadId, context.tenantId]
+                    [description, normalizedType, cleanBranches, result.feeHeadId, context.tenantId]
                 );
             }
             return ok(context, result, 201);
@@ -165,16 +248,17 @@ export async function POST(req: NextRequest) {
 
         // 2. Fee Plan creation
         const {
-            name, courseId, branchId, batchId, subjectApplicability, paymentMode,
-            installmentFrequency, installmentCount, discountType, discountPercent, discountAmount, dueDayOfMonth,
-            effectiveStartDate, effectiveEndDate, isActive, items,
+            courseId, branchId, batchId, subjectApplicability, paymentMode,
+            installmentFrequency, installmentCount, dueDayOfMonth,
+            effectiveStartDate, effectiveEndDate, isActive,
         } = body;
-        const normalizedDiscType = discountType === 'flat' ? 'flat' : 'percent';
-        const discPctVal = normalizedDiscType === 'percent' ? Math.max(0, Math.min(100, Number(discountPercent || 0))) : 0;
-        const discAmtVal = normalizedDiscType === 'flat' ? Math.max(0, Number(discountAmount || 0)) : 0;
-        if (!name?.trim()) {
-            return problem(context, req, 400, 'Validation Error', 'Plan name is required.');
-        }
+        const name = v.requiredText(body.name, 'Plan name', { min: 2, max: 150 });
+        v.uuid(branchId, 'Branch', { optional: true });
+        v.uuid(courseId, 'Course', { optional: true });
+        v.uuid(batchId, 'Batch', { optional: true });
+        const items = planItems(body.items);
+        const subtotal = items.reduce((t, it) => t + Math.round(it.amount * 100), 0) / 100;
+        const discount = planDiscount(body, subtotal);
         const normalizedSubjApp = String(subjectApplicability || 'all_subjects');
         if (!VALID_SUBJECT_APPLICABILITY.has(normalizedSubjApp)) {
             return problem(context, req, 400, 'Validation Error', 'Invalid subject applicability.');
@@ -187,10 +271,9 @@ export async function POST(req: NextRequest) {
         if (normalizedInstFreq && !VALID_INSTALLMENT_FREQS.has(normalizedInstFreq)) {
             return problem(context, req, 400, 'Validation Error', 'Invalid installment frequency.');
         }
-        const instCount = normalizedPayMode === 'installment' ? Math.max(1, Math.min(36, Number(installmentCount || 3))) : 1;
-        if (effectiveStartDate && effectiveEndDate && String(effectiveEndDate) < String(effectiveStartDate)) {
-            return problem(context, req, 400, 'Validation Error', 'Effective end date must be on or after the start date.');
-        }
+        const schedule = planSchedule(normalizedPayMode === 'installment' ? installmentCount : undefined, dueDayOfMonth, { count: 3, dueDay: 5 });
+        const instCount = normalizedPayMode === 'installment' ? schedule.count : 1;
+        const dates = planDates(effectiveStartDate, effectiveEndDate);
 
         const relErr = await validatePlanRelations(context.tenantId, {
             branchId: branchId || null,
@@ -206,8 +289,8 @@ export async function POST(req: NextRequest) {
                 branchId: branchId || null,
                 courseId: courseId || null,
                 batchId: batchId || null,
-                effectiveStartDate: effectiveStartDate || null,
-                effectiveEndDate: effectiveEndDate || null,
+                effectiveStartDate: dates.start,
+                effectiveEndDate: dates.end,
             });
             if (conflictName) {
                 return problem(context, req, 409, 'Conflict', `An active fee plan ("${conflictName}") already exists for this branch/course/batch scope. Deactivate it first or choose a different scope.`);
@@ -216,12 +299,12 @@ export async function POST(req: NextRequest) {
 
         const result = await callFn<{ success: boolean; planId: string }>('billing.fn_fee_plan_create',
             context.tenantId,
-            name.trim(),
+            name,
             courseId || null,
-            discPctVal,
-            Number(dueDayOfMonth || 5),
+            discount.percent,
+            schedule.dueDay,
             activeFlag,
-            Array.isArray(items) ? JSON.stringify(items) : '[]',
+            JSON.stringify(items),
             context.actorId
         );
         if (result?.planId) {
@@ -245,10 +328,10 @@ export async function POST(req: NextRequest) {
                     normalizedPayMode,
                     normalizedInstFreq,
                     instCount,
-                    effectiveStartDate || null,
-                    effectiveEndDate || null,
-                    normalizedDiscType,
-                    discAmtVal,
+                    dates.start,
+                    dates.end,
+                    discount.type,
+                    discount.amount,
                     result.planId,
                     context.tenantId,
                 ]
@@ -256,6 +339,8 @@ export async function POST(req: NextRequest) {
         }
         return ok(context, result, 201);
     } catch (err) {
+        const dup = v.conflictMessage(err, DUPLICATE_CODE);
+        if (dup) return problem(context, req, 409, 'Conflict', dup);
         return fail(err, context, req);
     }
 }
@@ -268,6 +353,8 @@ export async function PUT(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const body = await req.json();
+        const branchProblem = await feeBranchProblem(context, body ?? {}, 'update');
+        if (branchProblem) return problem(context, req, 403, 'Forbidden', branchProblem);
 
         // Quick activate / deactivate Fee Head
         if (body.action === 'toggle_fee_head' && body.feeHeadId) {
@@ -320,10 +407,11 @@ export async function PUT(req: NextRequest) {
 
         // 1. Fee Head update
         if (body.type === 'fee_head' || body.feeHeadId) {
-            const { feeHeadId, code, name, description, feeType, frequency, isActive, branchIds } = body;
-            if (!feeHeadId || !name?.trim() || !code?.trim()) {
-                return problem(context, req, 400, 'Validation Error', 'Fee head ID, code, and name are required.');
-            }
+            const { feeType, frequency, isActive } = body;
+            const feeHeadId = v.uuid(body.feeHeadId, 'Fee head') as string;
+            const [current] = await query<{ code: string }>(`SELECT code FROM billing.fee_heads WHERE fee_head_id = $1 AND tenant_id = $2`, [feeHeadId, context.tenantId]);
+            if (!current) return problem(context, req, 404, 'Not Found', 'Fee head not found.');
+            const { name, code, description, cleanBranches } = feeHeadFields(body, current.code);
             const normalizedType = String(feeType || 'fixed').toLowerCase();
             const normalizedFreq = String(frequency || 'one-time').toLowerCase();
             if (!VALID_FEE_TYPES.has(normalizedType)) {
@@ -332,35 +420,42 @@ export async function PUT(req: NextRequest) {
             if (!VALID_FREQUENCIES.has(normalizedFreq)) {
                 return problem(context, req, 400, 'Validation Error', `Invalid frequency '${frequency}'.`);
             }
-            const cleanBranches: string[] | null = Array.isArray(branchIds) && branchIds.length > 0
-                ? [...new Set(branchIds.map(String).filter(Boolean))]
-                : null;
+            if (cleanBranches) {
+                const found = await query(`SELECT branch_id FROM tenant.branches WHERE tenant_id = $1 AND branch_id = ANY($2::uuid[])`, [context.tenantId, cleanBranches]);
+                if (found.length !== cleanBranches.length) {
+                    return problem(context, req, 400, 'Validation Error', 'One or more selected branches were not found.');
+                }
+            }
 
             const result = await callFn('billing.fn_fee_head_update',
                 context.tenantId,
                 feeHeadId,
-                code.trim().toUpperCase(),
-                name.trim(),
+                code,
+                name,
                 normalizedFreq,
                 isActive ?? true,
                 context.actorId
             );
             await query(
                 `UPDATE billing.fee_heads SET description = $1, fee_type = $2, branch_ids = $3::uuid[] WHERE fee_head_id = $4 AND tenant_id = $5`,
-                [description?.trim() || null, normalizedType, cleanBranches, feeHeadId, context.tenantId]
+                [description, normalizedType, cleanBranches, feeHeadId, context.tenantId]
             );
             return ok(context, result);
         }
 
         // 2. Fee Plan update
         const {
-            planId, name, courseId, branchId, batchId, subjectApplicability,
-            paymentMode, installmentFrequency, installmentCount, discountType, discountPercent, discountAmount,
-            dueDayOfMonth, effectiveStartDate, effectiveEndDate, isActive, items,
+            courseId, branchId, batchId, subjectApplicability,
+            paymentMode, installmentFrequency, installmentCount,
+            dueDayOfMonth, effectiveStartDate, effectiveEndDate, isActive,
         } = body;
-        if (!planId || !name?.trim()) {
-            return problem(context, req, 400, 'Validation Error', 'Plan ID and name are required.');
-        }
+        const planId = v.uuid(body.planId, 'Fee plan') as string;
+        const name = v.requiredText(body.name, 'Plan name', { min: 2, max: 150 });
+        v.uuid(branchId, 'Branch', { optional: true });
+        v.uuid(courseId, 'Course', { optional: true });
+        v.uuid(batchId, 'Batch', { optional: true });
+        // Items are optional on update (left as they are when omitted), but a list that is sent must be valid
+        const items = body.items === undefined || body.items === null ? null : planItems(body.items);
 
         const [existingPlan] = await query<{
             course_id: string | null;
@@ -392,19 +487,24 @@ export async function PUT(req: NextRequest) {
         const resolvedInstFreq = resolvedPayMode === 'installment'
             ? (installmentFrequency !== undefined ? String(installmentFrequency || 'monthly') : (existingPlan.installment_frequency || 'monthly'))
             : null;
-        const resolvedInstCount = resolvedPayMode === 'installment'
-            ? Math.max(1, Math.min(36, Number(installmentCount !== undefined ? installmentCount : (existingPlan.installment_count || 3))))
-            : 1;
-        const resolvedStartDate = effectiveStartDate !== undefined ? (effectiveStartDate || null) : existingPlan.effective_start_date;
-        const resolvedEndDate = effectiveEndDate !== undefined ? (effectiveEndDate || null) : existingPlan.effective_end_date;
+        // Only values sent are checked; an omitted count keeps the stored one
+        const schedule = planSchedule(resolvedPayMode === 'installment' ? installmentCount : undefined, dueDayOfMonth,
+            { count: existingPlan.installment_count || 3, dueDay: null });
+        const resolvedInstCount = resolvedPayMode === 'installment' ? schedule.count : 1;
+        const dates = planDates(
+            effectiveStartDate !== undefined ? effectiveStartDate : existingPlan.effective_start_date,
+            effectiveEndDate !== undefined ? effectiveEndDate : existingPlan.effective_end_date,
+        );
+        const resolvedStartDate = dates.start;
+        const resolvedEndDate = dates.end;
 
-        const normalizedDiscType = discountType === 'flat' ? 'flat' : 'percent';
-        const discPctVal = normalizedDiscType === 'percent' ? Math.max(0, Math.min(100, Number(discountPercent || 0))) : 0;
-        const discAmtVal = normalizedDiscType === 'flat' ? Math.max(0, Number(discountAmount || 0)) : 0;
-
-        if (resolvedStartDate && resolvedEndDate && String(resolvedEndDate) < String(resolvedStartDate)) {
-            return problem(context, req, 400, 'Validation Error', 'Effective end date must be on or after the start date.');
-        }
+        // The flat discount is checked against the items sent, or the plan's stored items when none are sent
+        const [stored] = items ? [] : await query<{ total: string | null }>(
+            `SELECT SUM(amount)::text AS total FROM billing.fee_plan_items WHERE plan_id = $1`, [planId]);
+        const subtotal = items
+            ? items.reduce((t, it) => t + Math.round(it.amount * 100), 0) / 100
+            : Number(stored?.total ?? 0);
+        const discount = planDiscount(body, subtotal);
 
         const relErr = await validatePlanRelations(context.tenantId, {
             branchId: resolvedBranchId,
@@ -432,10 +532,10 @@ export async function PUT(req: NextRequest) {
         const result = await callFn('billing.fn_fee_plan_update',
             context.tenantId,
             planId,
-            name.trim(),
-            discPctVal,
+            name,
+            discount.percent,
             activeFlag,
-            Array.isArray(items) ? JSON.stringify(items) : null,
+            items ? JSON.stringify(items) : null,
             context.actorId
         );
         await query(
@@ -461,17 +561,19 @@ export async function PUT(req: NextRequest) {
                 resolvedPayMode,
                 resolvedInstFreq,
                 resolvedInstCount,
-                dueDayOfMonth !== undefined ? Number(dueDayOfMonth) : null,
+                schedule.dueDay,
                 resolvedStartDate,
                 resolvedEndDate,
-                normalizedDiscType,
-                discAmtVal,
+                discount.type,
+                discount.amount,
                 planId,
                 context.tenantId,
             ]
         );
         return ok(context, result);
     } catch (err) {
+        const dup = v.conflictMessage(err, DUPLICATE_CODE);
+        if (dup) return problem(context, req, 409, 'Conflict', dup);
         return fail(err, context, req);
     }
 }
@@ -482,6 +584,7 @@ export async function PUT(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
     const context = await authorize(req, 'billing.write');
     if (context instanceof Response) return context;
+    if (context.restrictedBranchId) return problem(context, req, 403, 'Forbidden', 'Fee heads apply to the whole academy. Ask an academy administrator or Finance to change them.');
     try {
         const feeHeadId = req.nextUrl.searchParams.get('feeHeadId');
         if (!feeHeadId) {

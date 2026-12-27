@@ -14,11 +14,14 @@ async function readBranch(tenantId: string, body: Record<string, unknown>, branc
     if (!/^[A-Z0-9][A-Z0-9_-]*$/.test(code)) v.invalid('Branch code may use letters, numbers, hyphens and underscores only.');
     const address = v.text(body.address, 'Address', { max: 500, optional: true });
     const phone = v.phone(body.phone, 'Phone number', { optional: true });
+    // head_name is VARCHAR(150); a typed name (no user picked) must also be a real name, not one letter
+    const picked = typeof body.headUserId === 'string' && body.headUserId.trim() !== '';
+    const headName = v.text(body.headName, 'Manager name', { min: picked ? undefined : 2, max: 150, optional: true });
     const [dup] = await query<{ name: string }>(
         `SELECT name FROM tenant.branches WHERE tenant_id = $1 AND LOWER(TRIM(name)) = LOWER($2) AND ($3::uuid IS NULL OR branch_id <> $3::uuid) LIMIT 1`,
         [tenantId, name, branchId]);
     if (dup) throw Object.assign(new Error(`A branch named "${dup.name}" already exists.`), { code: '23505' });
-    return { name, code, address, phone };
+    return { name, code, address, phone, headName };
 }
 
 /** Refuses, before anything is written, a chosen head who is a member of this academy in a role other than Branch Manager. */
@@ -197,8 +200,8 @@ export async function POST(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const body = await req.json();
-        const { headUserId, headName, isPrimary, isActive } = body;
-        const { name, code, address, phone } = await readBranch(context.tenantId, body, null);
+        const { headUserId, isPrimary, isActive } = body;
+        const { name, code, address, phone, headName } = await readBranch(context.tenantId, body, null);
         await assertHeadAllowed(context.tenantId, headUserId);
 
         const result = await callFn<{ success: boolean; branchId: string }>('tenant.fn_branch_create',
@@ -251,11 +254,11 @@ export async function PUT(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const body = await req.json();
-        const { headUserId, headName, isPrimary, isActive } = body;
+        const { headUserId, isPrimary, isActive } = body;
         const branchId = v.uuid(body.branchId, 'Branch ID') as string;
         const [owned] = await query(`SELECT 1 FROM tenant.branches WHERE branch_id = $1 AND tenant_id = $2`, [branchId, context.tenantId]);
         if (!owned) return problem(context, req, 404, 'Not Found', 'Branch not found.');
-        const { name, code, address, phone } = await readBranch(context.tenantId, body, branchId);
+        const { name, code, address, phone, headName } = await readBranch(context.tenantId, body, branchId);
         await assertHeadAllowed(context.tenantId, headUserId);
 
         const synced = await syncBranchManager(context.tenantId, branchId, headUserId, headName);

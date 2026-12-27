@@ -4,6 +4,7 @@ import { enableGuardianLogin } from '@/lib/guardian-login';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { requireGuardianInScope, requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
+import * as v from '@/lib/api/validate';
 
 /** Branch-restricted users (and Staff limited to batches) may only link students they can reach (403 otherwise). */
 async function requireStudentsInScope(context: Parameters<typeof requireStudentInScope>[0], studentIds: unknown) {
@@ -11,6 +12,57 @@ async function requireStudentsInScope(context: Parameters<typeof requireStudentI
     for (const id of studentIds) await requireStudentInScope(context, String(id));
 }
 import { emitNotification } from '@/lib/notifications/service';
+
+// The same rules as the Add / Edit parent forms, so a direct API call cannot save what the UI refuses
+const RELATIONSHIPS = ['Parent', 'Mother', 'Father', 'Guardian', 'Grandparent', 'Other'];
+const EMAIL_TAKEN = 'A parent with this email already exists. Link the student to them instead.';
+const SIGN_IN_TAKEN = 'This email is already used by another sign-in.';
+const SIGN_IN_EMAIL = { users_email_key: SIGN_IN_TAKEN, idx_users_email_lower: SIGN_IN_TAKEN };
+
+/** 2–100 letters (spaces, apostrophes and hyphens allowed), trimmed. */
+function personName(value: unknown, label: string): string {
+    const name = v.requiredText(value, label, { max: 100 });
+    if (name.length < 2 || !/^[a-zA-Z\s'-]+$/.test(name)) v.invalid(`${label} must be at least 2 characters and contain only letters.`);
+    return name;
+}
+
+function relationshipOf(value: unknown, stored?: string): string {
+    const relationship = v.text(value, 'Relationship', { max: 50, optional: true }) ?? 'Parent';
+    // A value saved before the list existed may be kept on edit
+    if (!RELATIONSHIPS.includes(relationship) && relationship !== stored) v.invalid(`Relationship must be one of: ${RELATIONSHIPS.join(', ')}.`);
+    return relationship;
+}
+
+const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
+
+/** undefined = leave the photo as it is; null = remove it; otherwise a PNG / JPG / WebP data URL of at most 2 MB. */
+function photoOf(value: unknown): string | null | undefined {
+    if (value === undefined) return undefined;
+    if (value === null || value === '') return null;
+    const photo = typeof value === 'string' ? value.trim() : '';
+    const m = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(photo);
+    if (!m) v.invalid('Photo must be a PNG, JPG or WebP image.');
+    if (Math.floor((m![2].length * 3) / 4) > MAX_PHOTO_BYTES) v.invalid('Photo must be 2 MB or smaller.');
+    return photo;
+}
+
+/** Whether migration 042 (guardians.photo) has run. Only a "yes" is remembered, so applying it takes effect without a restart. */
+let photoColumn = false;
+async function hasPhotoColumn() {
+    if (!photoColumn) {
+        const [row] = await query<{ found: number }>(
+            `SELECT 1 AS found FROM information_schema.columns WHERE table_schema = 'academics' AND table_name = 'guardians' AND column_name = 'photo'`);
+        photoColumn = Boolean(row);
+    }
+    return photoColumn;
+}
+const PHOTO_UNAVAILABLE = 'Parent photos are not available yet: the database update for them (migration 042) has not been applied.';
+
+function studentIdList(value: unknown): string[] {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value)) v.invalid('Linked students must be a list.');
+    return [...new Set((value as unknown[]).map(id => v.uuid(id, 'Linked student') as string))];
+}
 
 /**
  * Guardian Directory API — branch-scoped
@@ -68,6 +120,20 @@ export async function GET(req: NextRequest) {
                 overdueDays,
             };
         });
+
+        // Each parent's photo (after migration 042), for the list, the profile and the edit form
+        if (await hasPhotoColumn()) {
+            const photos = await query<{ guardian_id: string; photo: string }>(
+                `SELECT guardian_id, photo FROM academics.guardians WHERE tenant_id = $1 AND photo IS NOT NULL`, [context.tenantId]);
+            const byId = new Map(photos.map(p => [p.guardian_id, p.photo]));
+            for (const g of enriched as Array<{ guardianId: string; photo?: string | null }>) g.photo = byId.get(g.guardianId) ?? null;
+        }
+
+        // A login switched off with Disable login no longer counts as portal access
+        const disabled = new Set((await query<{ guardian_id: string }>(
+            `SELECT g.guardian_id FROM academics.guardians g JOIN tenant.memberships m ON m.tenant_id = g.tenant_id AND m.user_id = g.user_id AND m.role = 'Guardian'
+             WHERE g.tenant_id = $1 AND NOT m.is_active`, [context.tenantId])).map(r => r.guardian_id));
+        for (const g of enriched as Array<{ guardianId: string; hasPortalAccess?: boolean }>) if (disabled.has(g.guardianId)) g.hasPortalAccess = false;
 
         const guardianId = req.nextUrl.searchParams.get('guardianId');
         if (guardianId) {
@@ -144,20 +210,35 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'guardians.write');
     if (context instanceof Response) return context;
     try {
-        const { firstName, lastName, relationship, phone, email, studentIds, createLogin } = await req.json();
-        await requireStudentsInScope(context, studentIds);
-        if (!firstName || !lastName || !phone || !email || !Array.isArray(studentIds) || studentIds.length === 0) {
+        const body = await req.json();
+        await requireStudentsInScope(context, body.studentIds);
+        if (!body.firstName || !body.lastName || !body.phone || !body.email || !Array.isArray(body.studentIds) || body.studentIds.length === 0) {
             return problem(context, req, 400, 'Validation Error', 'Name, phone, email and at least one linked student are required.');
         }
+        const firstName = personName(body.firstName, 'First name');
+        const lastName = personName(body.lastName, 'Last name');
+        const relationship = relationshipOf(body.relationship);
+        const phone = v.phone(body.phone, 'Phone number') as string;
+        const email = v.email(body.email, 'Email address') as string;
+        const studentIds = studentIdList(body.studentIds);
+        const createLogin = Boolean(body.createLogin);
+        const photo = photoOf(body.photo);
+        if (photo && !(await hasPhotoColumn())) return problem(context, req, 409, 'Conflict', PHOTO_UNAVAILABLE);
+
+        // One parent record per email in the academy: a second child is linked to the parent who is already here
+        const [taken] = await query(`SELECT 1 FROM academics.guardians WHERE tenant_id = $1 AND lower(email) = $2 LIMIT 1`, [context.tenantId, email]);
+        if (taken) return problem(context, req, 409, 'Conflict', EMAIL_TAKEN);
+
         const created = await callFn<{ guardianId: string }>('academics.fn_guardian_create',
-            context.tenantId, firstName, lastName, relationship || 'Parent', phone, email, studentIds, context.actorId);
+            context.tenantId, firstName, lastName, relationship, phone, email, studentIds, context.actorId);
+        if (photo) await query(`UPDATE academics.guardians SET photo = $1 WHERE tenant_id = $2 AND guardian_id = $3`, [photo, context.tenantId, created.guardianId]);
         await emitNotification({
             tenantId: context.tenantId,
             branchId: context.restrictedBranchId ?? context.branchId,
             module: 'guardians',
             eventType: 'guardian.created',
             title: 'Guardian Registered',
-            message: `${firstName} ${lastName} (${relationship || 'Parent'}) was added as a guardian.`,
+            message: `${firstName} ${lastName} (${relationship}) was added as a guardian.`,
             priority: 'low',
             entityType: 'guardian',
             entityId: created.guardianId,
@@ -180,32 +261,62 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'guardians.write');
     if (context instanceof Response) return context;
     try {
-        const { guardianId, firstName, lastName, relationship, phone, email, isPrimary, studentIds } = await req.json();
-        if (guardianId) await requireGuardianInScope(context, String(guardianId));
-        await requireStudentsInScope(context, studentIds);
-        if (!guardianId || !firstName?.trim() || !lastName?.trim() || !phone?.trim() || !email?.trim()) {
+        const body = await req.json();
+        const { isPrimary } = body;
+        const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
+        if (!body.guardianId || !text(body.firstName) || !text(body.lastName) || !text(body.phone) || !text(body.email)) {
             return problem(context, req, 400, 'Validation Error', 'Guardian ID, first name, last name, phone, and email are required.');
+        }
+        const guardianId = v.uuid(body.guardianId, 'Guardian') as string;
+        await requireGuardianInScope(context, guardianId);
+        await requireStudentsInScope(context, body.studentIds);
+        const [current] = await query<{ user_id: string | null; relationship: string }>(
+            `SELECT user_id, relationship FROM academics.guardians WHERE guardian_id = $1 AND tenant_id = $2`, [guardianId, context.tenantId]);
+        if (!current) return problem(context, req, 404, 'Not Found', 'Guardian not found.');
+
+        // Same rules as adding a parent
+        const firstName = personName(body.firstName, 'First name');
+        const lastName = personName(body.lastName, 'Last name');
+        const relationship = relationshipOf(body.relationship, current.relationship);
+        const phone = v.phone(body.phone, 'Phone number') as string;
+        const email = v.email(body.email, 'Email address') as string;
+        const studentIds = studentIdList(body.studentIds);
+        const photo = photoOf(body.photo);
+        if (photo !== undefined && !(await hasPhotoColumn())) {
+            if (photo) return problem(context, req, 409, 'Conflict', PHOTO_UNAVAILABLE);
+        }
+
+        const [taken] = await query(`SELECT 1 FROM academics.guardians WHERE tenant_id = $1 AND lower(email) = $2 AND guardian_id <> $3 LIMIT 1`,
+            [context.tenantId, email, guardianId]);
+        if (taken) return problem(context, req, 409, 'Conflict', EMAIL_TAKEN);
+        // The portal sign-in follows the parent's email, and sign-in emails are unique across ClassSphere
+        if (current.user_id) {
+            const [otherSignIn] = await query(`SELECT 1 FROM identity_app.users WHERE lower(email) = $1 AND user_id <> $2 LIMIT 1`, [email, current.user_id]);
+            if (otherSignIn) return problem(context, req, 409, 'Conflict', SIGN_IN_TAKEN);
         }
 
         const result = await callFn('academics.fn_guardian_update',
             context.tenantId,
             guardianId,
-            firstName.trim(),
-            lastName.trim(),
-            relationship || 'Parent',
-            phone.trim(),
-            email.trim().toLowerCase(),
+            firstName,
+            lastName,
+            relationship,
+            phone,
+            email,
             isPrimary !== undefined ? Boolean(isPrimary) : null,
-            Array.isArray(studentIds) && studentIds.length > 0 ? studentIds : null,
+            studentIds.length > 0 ? studentIds : null,
             context.actorId
         );
+        if (photo !== undefined && (await hasPhotoColumn())) {
+            await query(`UPDATE academics.guardians SET photo = $1 WHERE tenant_id = $2 AND guardian_id = $3`, [photo, context.tenantId, guardianId]);
+        }
         await emitNotification({
             tenantId: context.tenantId,
             branchId: context.restrictedBranchId ?? context.branchId,
             module: 'guardians',
             eventType: 'guardian.updated',
             title: 'Guardian Profile Updated',
-            message: `Guardian profile for ${firstName.trim()} ${lastName.trim()} was updated.`,
+            message: `Guardian profile for ${firstName} ${lastName} was updated.`,
             priority: 'low',
             entityType: 'guardian',
             entityId: guardianId,
@@ -214,6 +325,8 @@ export async function PUT(req: NextRequest) {
         });
         return ok(context, result);
     } catch (err) {
+        const clash = v.conflictMessage(err, SIGN_IN_EMAIL);
+        if (clash) return problem(context, req, 409, 'Conflict', clash);
         return fail(err, context, req);
     }
 }

@@ -420,7 +420,7 @@ test('13: guardian pays online through Razorpay; tampering is refused', async t1
         const declared = await must(post(body, key));
         assert.deepEqual(declared.receipts.map((r: Json) => r.amount), [2000, 1000]);
         assert.equal((await must(post(body, key))).receipts.length, 2, 'resubmitting does not duplicate');
-        assert.equal((await post({ ...body, amount: 1500 }, randomUUID())).status, 400, 'cannot over-declare');
+        assert.equal((await post({ ...body, amount: 1500, paymentReference: 'UTR1-B' }, randomUUID())).status, 400, 'cannot over-declare');
         const view = courseOf(await breakdown(s), c2);
         assert.deepEqual([view.balanceAmount, view.pendingVerification, (await breakdown(s)).totalPaid], [4000, 3000, before]);
         const first = declared.receipts[0].paymentId;
@@ -1391,7 +1391,10 @@ test('portal: online fees settle only by a captured Razorpay payment, also when 
     const s = await student(c.batchId);
     const billed = await bill(s, c, 2, 0);
     const guardian = await callFn<{ guardianId: string }>('academics.fn_guardian_create', tenantId, 'Par', 'Ent', 'Parent', '9876500000', `g${++counter}@example.com`, [s], users.TenantAdmin);
-    const send = (body: Json) => call(portal.POST, 'POST', 'TenantAdmin', { key: randomUUID(), body: { wardId: s, guardianId: guardian.guardianId, ...body } });
+    // Payments come from the parent's own sign-in; the staff preview of the portal is read-only (QA F7-03)
+    const parent = await createUser('Guardian');
+    await query('UPDATE academics.guardians SET user_id = $1 WHERE guardian_id = $2', [parent, guardian.guardianId]);
+    const send = (body: Json) => call(portal.POST, 'POST', 'Guardian', { userId: parent, key: randomUUID(), body: { wardId: s, ...body } });
     const paid = async () => courseOf(await breakdown(s), c).paidAmount;
 
     for (const paymentMethod of ['AutoPay', 'autopay', 'UPI', 'Razorpay', undefined]) {
@@ -1420,7 +1423,9 @@ test('portal: online fees settle only by a captured Razorpay payment, also when 
         const stranger = await student(c.batchId);
         const other = await callFn<{ guardianId: string }>('academics.fn_guardian_create', tenantId, 'Oth', 'Er', 'Parent', '9876500001', `g${++counter}@example.com`, [stranger], users.TenantAdmin);
         items = [base];
-        assert.equal((await call(portal.POST, 'POST', 'TenantAdmin', { body: { action: 'payment_status', wardId: stranger, guardianId: other.guardianId, razorpayOrderId: order.orderId } })).status, 404);
+        // Another family's child is not in this parent's household
+        void other;
+        assert.equal((await call(portal.POST, 'POST', 'Guardian', { userId: parent, body: { action: 'payment_status', wardId: stranger, razorpayOrderId: order.orderId } })).status, 404);
         const results = await Promise.all([status(), status(), send({ action: 'payment_status' })]);
         assert.deepEqual(results.map(r => r.status), [200, 200, 200]);
         assert.equal((await must(status())).status, 'paid');

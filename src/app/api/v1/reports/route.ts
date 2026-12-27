@@ -2,11 +2,71 @@ import { NextRequest } from 'next/server';
 import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
+import * as v from '@/lib/api/validate';
+import { academyToday } from '@/lib/billing/course-period';
 
 /**
  * Reports, Dashboards & Compliance Audit API — branch-scoped
  * Traceability: TDD Section 10.4, 20; PLT-009
  */
+/**
+ * Tournament figures for the dashboard cards: tournaments not yet ended (upcoming / in progress) and their entry fees
+ * (the invoices the Entries step raises, idempotency key "tournament-entry-<event>-<student>"). Branch users see their
+ * branch's tournaments plus academy-wide ones, and the fees of their branch's students.
+ */
+async function tournamentStats(tenantId: string, branchId: string | null) {
+    const today = await academyToday({ query }, tenantId);
+    const [events] = await query<{ upcoming: number; live: number; entries: number; completed: number }>(
+        `SELECT count(*) FILTER (WHERE status = 'scheduled' AND event_date > $3::date)::int AS upcoming,
+                count(*) FILTER (WHERE status = 'scheduled' AND event_date <= $3::date AND COALESCE(end_date, event_date) >= $3::date)::int AS live,
+                COALESCE(sum((SELECT count(*) FROM activities.event_participants p WHERE p.event_id = e.event_id))
+                    FILTER (WHERE status = 'scheduled' AND COALESCE(end_date, event_date) >= $3::date), 0)::int AS entries,
+                count(*) FILTER (WHERE status = 'completed' AND date_trunc('year', event_date) = date_trunc('year', $3::date))::int AS completed
+         FROM activities.events e
+         WHERE e.tenant_id = $1 AND e.kind = 'tournament' AND ($2::uuid IS NULL OR e.branch_id IS NULL OR e.branch_id = $2::uuid)`,
+        [tenantId, branchId, today]);
+    const [fees] = await query<{ invoiced: string; collected: string; outstanding: string; unpaid: number }>(
+        `SELECT COALESCE(sum(i.total_amount), 0)::text AS invoiced, COALESCE(sum(i.paid_amount), 0)::text AS collected,
+                COALESCE(sum(GREATEST(i.balance_amount, 0)), 0)::text AS outstanding,
+                count(*) FILTER (WHERE i.balance_amount > 0)::int AS unpaid
+         FROM billing.invoices i LEFT JOIN academics.students s ON s.student_id = i.student_id
+         WHERE i.tenant_id = $1 AND i.idempotency_key LIKE 'tournament-entry-%' AND i.status NOT IN ('void', 'cancelled', 'waived')
+           AND ($2::uuid IS NULL OR s.branch_id = $2::uuid)`,
+        [tenantId, branchId]);
+    // Tournament Management (migration 043): drafts left out, registrations pending approval and upcoming matches.
+    // Before the migration these columns do not exist and the extra figures stay 0.
+    const [more] = await query<{ drafts_upcoming: number; drafts_live: number; pending: number; matches: number; participants: number }>(
+        `SELECT count(*) FILTER (WHERE e.is_draft AND status = 'scheduled' AND event_date > $3::date)::int AS drafts_upcoming,
+                count(*) FILTER (WHERE e.is_draft AND status = 'scheduled' AND event_date <= $3::date AND COALESCE(end_date, event_date) >= $3::date)::int AS drafts_live,
+                (SELECT count(*)::int FROM activities.event_participants p JOIN activities.events t ON t.event_id = p.event_id
+                 WHERE t.tenant_id = $1 AND t.kind = 'tournament' AND t.status = 'scheduled' AND p.entry_status = 'pending' AND ($2::uuid IS NULL OR t.branch_id IS NULL OR t.branch_id = $2::uuid)) AS pending,
+                (SELECT count(*)::int FROM activities.events m JOIN activities.events t ON t.event_id = m.tournament_id
+                 WHERE t.tenant_id = $1 AND m.status = 'scheduled' AND m.event_date >= $3::date AND NOT t.is_draft AND ($2::uuid IS NULL OR t.branch_id IS NULL OR t.branch_id = $2::uuid)) AS matches,
+                (SELECT count(*)::int FROM activities.event_participants p JOIN activities.events t ON t.event_id = p.event_id
+                 WHERE t.tenant_id = $1 AND t.kind = 'tournament' AND t.status = 'scheduled' AND NOT t.is_draft AND p.entry_status IN ('pending', 'approved') AND ($2::uuid IS NULL OR t.branch_id IS NULL OR t.branch_id = $2::uuid)) AS participants
+         FROM activities.events e WHERE e.tenant_id = $1 AND e.kind = 'tournament' AND ($2::uuid IS NULL OR e.branch_id IS NULL OR e.branch_id = $2::uuid)`,
+        [tenantId, branchId, today]).catch(() => [undefined]);
+    return {
+        upcoming: Math.max(0, (events?.upcoming ?? 0) - (more?.drafts_upcoming ?? 0)), inProgress: Math.max(0, (events?.live ?? 0) - (more?.drafts_live ?? 0)),
+        entries: more ? more.participants : events?.entries ?? 0, completedThisYear: events?.completed ?? 0,
+        pendingRegistrations: more?.pending ?? 0, upcomingMatches: more?.matches ?? 0,
+        fees: { invoiced: Number(fees?.invoiced ?? 0), collected: Number(fees?.collected ?? 0), outstanding: Number(fees?.outstanding ?? 0), unpaidInvoices: fees?.unpaid ?? 0 },
+    };
+}
+
+/** The latest audit entries that belong to one branch: its students, their payments and invoices, or entries naming the branch. Never salaries. */
+async function branchActivity(tenantId: string, branchId: string) {
+    const rows = await query<{ action: string; entity_type: string; details: unknown; created_at: string }>(
+        `SELECT a.action, a.entity_type, a.details, a.created_at FROM audit.compliance_logs a
+         WHERE a.tenant_id = $1 AND a.action NOT ILIKE 'payroll.%' AND a.action NOT ILIKE 'salary%' AND a.entity_type NOT IN ('salary_payout', 'salary', 'payroll', 'expense', 'membership')
+           AND (a.details->>'branchId' = $2::text
+                OR (a.entity_type = 'student' AND EXISTS (SELECT 1 FROM academics.students s WHERE s.student_id::text = a.entity_id AND s.branch_id = $2::uuid))
+                OR (a.entity_type = 'payment' AND EXISTS (SELECT 1 FROM billing.payments p JOIN academics.students s ON s.student_id = p.student_id WHERE p.payment_id::text = a.entity_id AND s.branch_id = $2::uuid))
+                OR (a.entity_type = 'invoice' AND EXISTS (SELECT 1 FROM billing.invoices i JOIN academics.students s ON s.student_id = i.student_id WHERE i.invoice_id::text = a.entity_id AND s.branch_id = $2::uuid)))
+         ORDER BY a.created_at DESC LIMIT 6`, [tenantId, branchId]);
+    return rows.map(r => ({ action: r.action, entityType: r.entity_type, details: r.details, createdAt: r.created_at }));
+}
+
 export async function GET(req: NextRequest) {
     const searchParams = req.nextUrl.searchParams;
     const reportType = searchParams.get('type') || 'aging';
@@ -18,16 +78,24 @@ export async function GET(req: NextRequest) {
 
     try {
         switch (reportType) {
-            case 'audit':
+            case 'audit': {
+                // Whole numbers only: parseInt('abc') gave NaN and a 500; a limit above 200 is still capped as before
+                const limit = v.num(searchParams.get('limit') || '50', 'Limit', { min: 0, integer: true }) as number;
+                const offset = v.num(searchParams.get('offset') || '0', 'Offset', { min: 0, max: 1_000_000, integer: true }) as number;
                 return ok(context, await callFn('reporting.fn_audit_search',
                     context.tenantId || null,
-                    searchParams.get('action') || null,
-                    Math.min(parseInt(searchParams.get('limit') || '50', 10), 200),
-                    parseInt(searchParams.get('offset') || '0', 10)));
+                    v.text(searchParams.get('action'), 'Action', { max: 100, optional: true }),
+                    Math.min(limit, 200),
+                    offset));
+            }
             case 'platform':
                 return ok(context, await callFn('reporting.fn_platform_metrics'));
-            case 'dashboard':
-                return ok(context, await callFn('reporting.fn_dashboard_summary', context.tenantId, context.branchId));
+            case 'dashboard': {
+                const summary = await callFn<Record<string, unknown>>('reporting.fn_dashboard_summary', context.tenantId, context.branchId);
+                // A branch manager sees only their branch's activity: the summary's audit feed is academy-wide (QA BUG-R-04/A-07)
+                if (context.restrictedBranchId) summary.recentActivity = await branchActivity(context.tenantId, context.restrictedBranchId);
+                return ok(context, { ...summary, tournaments: await tournamentStats(context.tenantId, context.branchId) });
+            }
             case 'activities':
                 // Memberships, matches, events, facilities, inventory and assessments (category modules)
                 return ok(context, await callFn('activities.fn_activity_summary', context.tenantId, context.branchId));

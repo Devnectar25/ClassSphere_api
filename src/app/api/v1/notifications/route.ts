@@ -59,7 +59,9 @@ export async function PATCH(req: NextRequest) {
         }
 
         if (action === 'mark_all_read') {
-            const res = await markAllNotificationsRead(context.tenantId, context.actorId);
+            // A page bell sends its modules, so only that page's notifications are marked read
+            const modules = Array.isArray(body?.modules) ? body.modules.map(String).filter((m: string) => /^[a-z_]{2,40}$/.test(m)) : [];
+            const res = await markAllNotificationsRead(context.tenantId, context.actorId, modules);
             return ok(context, { success: true, ...res });
         }
 

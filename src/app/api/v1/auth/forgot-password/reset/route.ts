@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { clientIp, hit, tooMany } from '@/lib/api/rate-limit';
 import { callFn } from '@/lib/db/db';
 import { hashPassword, passwordVersion, verifyPassword, verifyResetChallenge } from '@/lib/auth';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
@@ -34,6 +35,9 @@ export async function POST(req: NextRequest) {
         if (!resetToken) {
             return fail(400, 'Validation Error', 'Reset session is missing. Please request a new OTP.');
         }
+        // The same guessing limit as the verify step: the code is checked again here
+        const wait = Math.max(hit(`otp:token:${resetToken.slice(-32)}`, 5, 15 * 60 * 1000), hit(`otp:ip:${clientIp(req)}`, 30, 15 * 60 * 1000));
+        if (wait) return tooMany(wait, correlationId, req.nextUrl.pathname);
         if (!/^\d{6}$/.test(otp)) {
             return fail(400, 'Validation Error', 'Please enter a valid 6-digit OTP.');
         }

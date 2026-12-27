@@ -1,4 +1,5 @@
 import { query } from '@/lib/db/db';
+import { UUID, invalid } from '@/lib/api/validate';
 import type { RequestContext } from '@/lib/api/context';
 
 /**
@@ -87,6 +88,13 @@ export async function batchInScope(context: RequestContext, batchId: string): Pr
 export async function requireAssignedBatch(context: RequestContext, batchId: string | null | undefined, message = 'This batch is not assigned to you.') {
     const scope = await staffScope(context);
     if (scope && !scope.batchIds.includes(String(batchId ?? ''))) throw forbidden(message);
+    if (!scope && batchId) {
+        // Everyone else: the batch must belong to this academy, and to the user's branch if they have one (QA BUG-R-07)
+        if (!UUID.test(String(batchId))) invalid('Batch is not a valid id.');
+        const [b] = await query<{ branch_id: string | null }>(`SELECT branch_id FROM academics.batches WHERE tenant_id = $1 AND batch_id = $2`, [context.tenantId, String(batchId)]);
+        if (!b) throw Object.assign(new Error('Batch not found.'), { code: 'P0002' });
+        if (context.restrictedBranchId && b.branch_id && b.branch_id !== context.restrictedBranchId) throw forbidden('This batch belongs to another branch.');
+    }
 }
 
 /** Ids of the students a Staff user may see; null when there is no such limit. */
@@ -99,19 +107,44 @@ export async function studentIdsInScope(context: RequestContext): Promise<Set<st
     return new Set(rows.map(r => r.student_id));
 }
 
+/**
+ * Students a user may see in lists: Staff and Instructors their batches' students (as studentIdsInScope), branch-restricted
+ * users (Branch Managers) their branch's students, academy admins everyone (null). QA BUG-P-02/P-03/R-03: the request
+ * lists used studentIdsInScope, which is null for Branch Managers, so they saw every branch's requests.
+ */
+export async function studentIdsVisible(context: RequestContext): Promise<Set<string> | null> {
+    const staff = await studentIdsInScope(context);
+    if (staff || !context.restrictedBranchId) return staff;
+    const rows = await query<{ student_id: string }>(
+        `SELECT s.student_id FROM academics.students s
+         WHERE s.tenant_id = $1 AND (s.branch_id = $2::uuid
+               OR EXISTS (SELECT 1 FROM academics.enrollments e JOIN academics.batches b ON b.batch_id = e.batch_id WHERE e.student_id = s.student_id AND b.branch_id = $2::uuid AND e.status <> ALL($3::text[])))`,
+        [context.tenantId, context.restrictedBranchId, LEFT]);
+    return new Set(rows.map(r => r.student_id));
+}
+
 /** Refuses students outside the user's branch or, for Staff, outside their batches. An unknown student is left to the caller. */
 export async function requireStudentInScope(context: RequestContext, studentId: string) {
+    if (!UUID.test(String(studentId))) invalid('studentId is not a valid id.');
     const scope = await staffScope(context);
-    if (!scope && !context.restrictedBranchId) return;
+    if (!scope && !context.restrictedBranchId) {
+        // Unrestricted users (academy admins) still only reach their own academy's students (QA BUG-P-01: a student of
+        // another academy could be linked to a parent here)
+        const [own] = await query<{ found: number }>(`SELECT 1 AS found FROM academics.students WHERE tenant_id = $1 AND student_id = $2`, [context.tenantId, studentId]);
+        if (!own) throw Object.assign(new Error('Student not found.'), { code: 'P0002' });
+        return;
+    }
     const [row] = await query<{ ok: boolean }>(
         `SELECT (CASE WHEN $3::uuid[] IS NOT NULL
                       THEN EXISTS (SELECT 1 FROM academics.enrollments e WHERE e.student_id = s.student_id AND e.batch_id = ANY($3::uuid[]) AND e.status <> ALL($4::text[]))
                       ELSE s.branch_id IS NULL OR s.branch_id = $5::uuid
-                           OR EXISTS (SELECT 1 FROM academics.enrollments e JOIN academics.batches b ON b.batch_id = e.batch_id WHERE e.student_id = s.student_id AND b.branch_id = $5::uuid)
+                           OR EXISTS (SELECT 1 FROM academics.enrollments e JOIN academics.batches b ON b.batch_id = e.batch_id WHERE e.student_id = s.student_id AND b.branch_id = $5::uuid AND e.status <> ALL($4::text[]))
                  END) AS ok
          FROM academics.students s WHERE s.tenant_id = $1 AND s.student_id = $2`,
         [context.tenantId, studentId, scope?.batchIds ?? null, LEFT, context.restrictedBranchId]);
-    if (row && !row.ok) throw forbidden(scope ? 'This student is not in a batch assigned to you.' : 'This student belongs to another branch.');
+    // A student of another academy is not found at all (it used to pass, because there was no row to refuse)
+    if (!row) throw Object.assign(new Error('Student not found.'), { code: 'P0002' });
+    if (!row.ok) throw forbidden(scope ? 'This student is not in a batch assigned to you.' : 'This student belongs to another branch.');
 }
 
 /** Ids of the invoices a Staff user may see; null when there is no such limit. */
@@ -142,6 +175,10 @@ export async function branchIdsInScope(context: RequestContext): Promise<Set<str
  * the caller (404).
  */
 export async function requireGuardianInScope(context: RequestContext, guardianId: string) {
+    // Everyone, admins included, only reaches their own academy's parents (as requireStudentInScope, QA NEW-05)
+    if (!UUID.test(String(guardianId))) invalid('Guardian is not a valid id.');
+    const [own] = await query<{ found: number }>(`SELECT 1 AS found FROM academics.guardians WHERE tenant_id = $1 AND guardian_id = $2`, [context.tenantId, String(guardianId)]);
+    if (!own) throw Object.assign(new Error('Guardian not found.'), { code: 'P0002' });
     if (!context.restrictedBranchId && !(await staffScope(context))) return;
     const children = await query<{ student_id: string }>(
         `SELECT student_id FROM academics.student_guardian_links WHERE tenant_id = $1 AND guardian_id::text = $2`,

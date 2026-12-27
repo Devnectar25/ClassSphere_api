@@ -58,7 +58,8 @@ test('expenses: record, validate, list with summary, edit, void', async () => {
     const ok1 = await must(add({ category: 'Rent', title: 'December rent', amount: 25000, expenseDate: today, paymentMethod: 'Bank Transfer', branchId: main }));
     await must(add({ category: 'Utilities', title: 'Electricity', amount: 1234.5, expenseDate: today }));
     for (const [bad, why] of [
-        [{ category: 'Pizza', title: 'x x', amount: 1, expenseDate: today }, 'unknown category'],
+        [{ category: 'X', title: 'x x', amount: 1, expenseDate: today }, 'category too short'],
+        [{ category: 'x'.repeat(61), title: 'x x', amount: 1, expenseDate: today }, 'category too long'],
         [{ category: 'Rent', title: ' ', amount: 1, expenseDate: today }, 'blank title'],
         [{ category: 'Rent', title: 'Rent', amount: 0, expenseDate: today }, 'zero'],
         [{ category: 'Rent', title: 'Rent', amount: -5, expenseDate: today }, 'negative'],
@@ -220,3 +221,14 @@ test('expenses: permanent delete for manual expenses, never salary ones; a copy 
     if (salary) assert.equal((await call('expenses', 'DELETE', users.admin, { search: `?expenseId=${salary.expenseId}&permanent=true` })).status, 409, 'salary payments are changed in Staff Salaries');
 });
 
+
+test('expenses: a typed category ("Other") is saved; a typed standard name is stored as the standard one; typed ones can be filtered', async () => {
+    const add = (body: Json) => call('expenses', 'POST', users.admin, { body });
+    await must(add({ category: 'Trophies & Medals', title: 'Winner trophies', amount: 1200, expenseDate: today, paymentMethod: 'Cash', branchId: main }));
+    const std = await must(add({ category: 'travel', title: 'Team bus', amount: 800, expenseDate: today, paymentMethod: 'Cash', branchId: main }));
+    const all = await must(call('expenses', 'GET', users.finance));
+    assert.ok(all.categories.includes('Trophies & Medals'), 'typed category offered again');
+    assert.equal(all.expenses.find((e: Json) => e.expenseId === std.expenseId).category, 'Travel');
+    const filtered = await must(call('expenses', 'GET', users.finance, { search: '?category=Trophies%20%26%20Medals' }));
+    assert.deepEqual(filtered.expenses.map((e: Json) => e.title), ['Winner trophies']);
+});

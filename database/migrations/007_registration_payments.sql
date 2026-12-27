@@ -24,8 +24,7 @@ CREATE TABLE IF NOT EXISTS platform.registration_payments (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 
-CREATE INDEX IF NOT EXISTS idx_reg_payments_order ON platform.registration_payments(order_id);
-CREATE INDEX IF NOT EXISTS idx_reg_payments_payment ON platform.registration_payments(payment_id);
+-- order_id and payment_id: UNIQUE constraints already index them (migration 039 dropped the duplicates)
 CREATE INDEX IF NOT EXISTS idx_reg_payments_status ON platform.registration_payments(payment_status);
 
 ALTER TABLE platform.subscriptions

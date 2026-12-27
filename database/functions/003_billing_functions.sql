@@ -56,6 +56,10 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM billing.enrollment_fee_plans fp WHERE fp.enrollment_id = e.enrollment_id AND fp.status = 'active')
           AND NOT EXISTS (SELECT 1 FROM billing.course_transfers ct
                           WHERE ct.to_enrollment_id = e.enrollment_id AND ct.fee_plan_status = 'pending')
+          -- Each enrollment is billed once per month, whatever the idempotency key of the run (QA NEW-01: two runs double-billed)
+          AND NOT EXISTS (SELECT 1 FROM billing.invoices x
+                          WHERE x.tenant_id = p_tenant_id AND x.enrollment_id = e.enrollment_id AND x.billing_period = v_period
+                            AND x.invoice_number LIKE v_prefix || '%' AND x.status NOT IN ('void', 'cancelled'))
     LOOP
         v_seq := v_seq + 1;
         v_inv_no := v_prefix || LPAD(v_seq::text, 4, '0');
@@ -1178,21 +1182,23 @@ BEGIN
       AND (p_branch_id IS NULL OR s.branch_id = p_branch_id)
       AND i.status NOT IN ('void', 'cancelled');
 
-    SELECT COALESCE(jsonb_agg(jsonb_build_object(
-        'branch_id', br.branch_id,
-        'branch_name', br.name,
-        'overdue_count', COUNT(DISTINCT i.invoice_id) FILTER (WHERE i.overdue_status = 'overdue' OR (i.balance_amount > 0 AND i.due_date < CURRENT_DATE)),
-        'overdue_amount', COALESCE(SUM(i.balance_amount) FILTER (WHERE i.overdue_status = 'overdue' OR (i.balance_amount > 0 AND i.due_date < CURRENT_DATE)), 0),
-        'late_fees_amount', COALESCE(SUM(i.late_fee_amount), 0),
-        'in_grace_count', COUNT(DISTINCT i.invoice_id) FILTER (WHERE i.overdue_status = 'in_grace'),
-        'waived_count', COUNT(DISTINCT i.invoice_id) FILTER (WHERE i.overdue_status = 'waived')
-    ) ORDER BY br.name), '[]'::jsonb) INTO v_branches
-    FROM tenant.branches br
-    LEFT JOIN academics.students s ON s.branch_id = br.branch_id AND s.tenant_id = p_tenant_id
-    LEFT JOIN billing.invoices i ON i.student_id = s.student_id AND i.tenant_id = p_tenant_id AND i.status NOT IN ('void', 'cancelled')
-    WHERE br.tenant_id = p_tenant_id
-      AND (p_branch_id IS NULL OR br.branch_id = p_branch_id)
-    GROUP BY br.branch_id, br.name;
+    -- Per-branch figures are aggregated first, then collected into one array (an aggregate inside jsonb_agg in the same
+    -- query is not allowed: "aggregate function calls cannot be nested", QA BUG-R-01)
+    SELECT COALESCE(jsonb_agg(to_jsonb(b) ORDER BY b.branch_name), '[]'::jsonb) INTO v_branches
+    FROM (
+        SELECT br.branch_id, br.name AS branch_name,
+               COUNT(DISTINCT i.invoice_id) FILTER (WHERE i.overdue_status = 'overdue' OR (i.balance_amount > 0 AND i.due_date < CURRENT_DATE)) AS overdue_count,
+               COALESCE(SUM(i.balance_amount) FILTER (WHERE i.overdue_status = 'overdue' OR (i.balance_amount > 0 AND i.due_date < CURRENT_DATE)), 0) AS overdue_amount,
+               COALESCE(SUM(i.late_fee_amount), 0) AS late_fees_amount,
+               COUNT(DISTINCT i.invoice_id) FILTER (WHERE i.overdue_status = 'in_grace') AS in_grace_count,
+               COUNT(DISTINCT i.invoice_id) FILTER (WHERE i.overdue_status = 'waived') AS waived_count
+        FROM tenant.branches br
+        LEFT JOIN academics.students s ON s.branch_id = br.branch_id AND s.tenant_id = p_tenant_id
+        LEFT JOIN billing.invoices i ON i.student_id = s.student_id AND i.tenant_id = p_tenant_id AND i.status NOT IN ('void', 'cancelled')
+        WHERE br.tenant_id = p_tenant_id
+          AND (p_branch_id IS NULL OR br.branch_id = p_branch_id)
+        GROUP BY br.branch_id, br.name
+    ) b;
 
     RETURN jsonb_build_object(
         'summary', v_summary,

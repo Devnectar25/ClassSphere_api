@@ -146,13 +146,14 @@ export async function calculateStudentCourseProgress(
             b.name AS batch_name,
             b.start_date::text AS batch_start_date,
             b.end_date::text AS batch_end_date,
-            c.branch_id,
+            -- The branch the student trains in: the batch's, else the student's home branch, else the program's
+            COALESCE(b.branch_id, s.branch_id, c.branch_id) AS branch_id,
             br.name AS branch_name
         FROM academics.enrollments e
         JOIN academics.students s ON s.student_id = e.student_id AND s.tenant_id = e.tenant_id
         JOIN academics.batches b ON b.batch_id = e.batch_id AND b.tenant_id = e.tenant_id
         JOIN academics.courses c ON c.course_id = b.course_id AND c.tenant_id = e.tenant_id
-        LEFT JOIN tenant.branches br ON br.branch_id = c.branch_id AND br.tenant_id = e.tenant_id
+        LEFT JOIN tenant.branches br ON br.branch_id = COALESCE(b.branch_id, s.branch_id, c.branch_id) AND br.tenant_id = e.tenant_id
         WHERE e.enrollment_id = $1 AND e.tenant_id = $2`,
         [enrollmentId, tenantId]
     );

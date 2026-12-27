@@ -1,10 +1,10 @@
 import { NextRequest } from 'next/server';
 import { randomUUID } from 'node:crypto';
-import { callFn, query } from '@/lib/db/db';
+import { callFn, query, withTransaction } from '@/lib/db/db';
 import { authorize, type RequestContext } from '@/lib/api/context';
 import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { staffScope, studentIdsInScope } from '@/lib/api/scope';
+import { requireGuardianInScope, staffScope, studentIdsInScope, studentIdsVisible } from '@/lib/api/scope';
 import { scheduledTests } from '@/lib/portal-tests';
 import { academyManagerIds, emitNotification } from '@/lib/notifications/service';
 import { academyToday } from '@/lib/billing/course-period';
@@ -31,25 +31,27 @@ async function wardActivities(tenantId: string, wardIds: string[]) {
              LEFT JOIN identity_app.users u ON u.user_id = t.coach_user_id
              WHERE t.tenant_id = $1 AND tm.student_id = ANY($2::uuid[]) AND t.is_active ORDER BY t.name`, [tenantId, wardIds]),
         query<{ student_id: string; event_id: string; kind: string; title: string; event_date: string; start_time: string | null; venue: string | null;
-                status: string; opponent: string | null; our_score: string | null; opponent_score: string | null; result: string | null; my_result: string | null }>(
+                status: string; opponent: string | null; our_score: string | null; opponent_score: string | null; result: string | null; my_result: string | null; winner: string | null; team_name: string | null; home_away: string | null }>(
             `SELECT DISTINCT ON (x.student_id, e.event_id) x.student_id, e.event_id, e.kind, e.title, e.event_date::text, to_char(e.start_time, 'HH24:MI') AS start_time,
-                    e.venue, e.status, e.opponent, e.our_score, e.opponent_score, e.result, x.my_result
+                    e.venue, e.status, e.opponent, e.our_score, e.opponent_score, e.result, x.my_result,
+                    to_jsonb(e) ->> 'winner' AS winner, COALESCE(tm_team.name, to_jsonb(e) ->> 'team_name') AS team_name, e.home_away
              FROM activities.events e
+             LEFT JOIN activities.teams tm_team ON tm_team.team_id = e.team_id
              JOIN (SELECT ep.event_id, ep.student_id, ep.result AS my_result FROM activities.event_participants ep
                    UNION ALL
                    SELECT ev.event_id, tm.student_id, NULL FROM activities.events ev JOIN activities.team_members tm ON tm.team_id = ev.team_id) x
                ON x.event_id = e.event_id
-             WHERE e.tenant_id = $1 AND x.student_id = ANY($2::uuid[]) AND e.status <> 'cancelled'
-               AND e.event_date >= $3::date - 60 AND e.event_date <= $3::date + 90
+             WHERE e.tenant_id = $1 AND x.student_id = ANY($2::uuid[])
+               AND e.event_date >= $3::date - 365 AND e.event_date <= $3::date + 90
              ORDER BY x.student_id, e.event_id`, [tenantId, wardIds, today]),
-        query<{ student_id: string; plan_name: string; start_date: string; end_date: string; status: string; amount: string; days_left: number }>(
+        query<{ student_id: string; plan_name: string; start_date: string; end_date: string; status: string; amount: string; days_left: number; payment_status: string | null; payment_method: string | null }>(
             `SELECT student_id, plan_name, start_date::text, end_date::text,
                     CASE WHEN status IN ('paused', 'cancelled') THEN status
                          WHEN end_date < $3::date THEN 'expired'
                          WHEN start_date > $3::date THEN 'upcoming'
                          WHEN end_date <= $3::date + 7 THEN 'expiring' ELSE 'active' END AS status,
-                    amount::text, (end_date - $3::date) AS days_left
-             FROM activities.memberships WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) ORDER BY end_date DESC`, [tenantId, wardIds, today]),
+                    amount::text, (end_date - $3::date) AS days_left, to_jsonb(m) ->> 'payment_status' AS payment_status, to_jsonb(m) ->> 'payment_method' AS payment_method
+             FROM activities.memberships m WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) ORDER BY end_date DESC`, [tenantId, wardIds, today]),
         query<{ student_id: string; title: string; kind: string; assessed_on: string; overall_score: string | null; current_level: string | null; result: string; scores: unknown }>(
             `SELECT student_id, title, kind, assessed_on::text, overall_score::text, current_level, result, scores
              FROM activities.assessments WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) AND kind = 'skill'
@@ -62,9 +64,10 @@ async function wardActivities(tenantId: string, wardIds: string[]) {
     for (const r of teams) get(r.student_id).teams.push({ name: r.name, discipline: r.discipline, position: r.position, jerseyNumber: r.jersey_number, isCaptain: r.is_captain, coach: r.coach });
     for (const r of events.sort((a, b) => a.event_date.localeCompare(b.event_date))) get(r.student_id).events.push({
         eventId: r.event_id, kind: r.kind, title: r.title, date: r.event_date, startTime: r.start_time, venue: r.venue, status: r.status,
-        opponent: r.opponent, score: r.our_score && r.opponent_score ? `${r.our_score} – ${r.opponent_score}` : null, result: r.result, myResult: r.my_result,
+        opponent: r.opponent, score: r.our_score && r.opponent_score ? `${r.our_score} – ${r.opponent_score}` : null, result: r.result, myResult: r.my_result, winner: r.winner,
+        teamName: r.team_name, homeAway: r.home_away,
     });
-    for (const r of memberships) get(r.student_id).memberships.push({ planName: r.plan_name, startDate: r.start_date, endDate: r.end_date, status: r.status, amount: Number(r.amount), daysLeft: r.days_left });
+    for (const r of memberships) get(r.student_id).memberships.push({ planName: r.plan_name, startDate: r.start_date, endDate: r.end_date, status: r.status, amount: Number(r.amount), daysLeft: r.days_left, paymentStatus: r.payment_status, paymentMethod: r.payment_method });
     for (const r of assessments) get(r.student_id).assessments.push({ title: r.title, date: r.assessed_on, overallScore: r.overall_score === null ? null : Number(r.overall_score), level: r.current_level, result: r.result, scores: r.scores });
     for (const r of equipment) get(r.student_id).equipment.push({ name: r.name, quantity: r.quantity, issuedOn: r.issued_on, dueOn: r.due_on });
     return out;
@@ -82,6 +85,38 @@ function checkPractice(date: unknown, hours: unknown, today: string) {
     if (h <= 0) v.invalid('Practice hours must be more than 0.');
     if (Math.round(h * 10) !== h * 10) v.invalid('Practice hours can have at most one decimal place.');
     return { day, hours: h };
+}
+
+/**
+ * One practice entry per child per day: saving a day that already has one updates its hours, drill and notes instead of
+ * adding a second entry (saving the same week twice used to double it). Locked per child and day, so two quick saves
+ * cannot both insert.
+ */
+async function savePracticeDay(tenantId: string, guardianId: string, studentId: string, day: string, hours: number, piece: string | null, notes: string | null, actorId: string) {
+    return withTransaction(async tx => {
+        await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`practice:${tenantId}:${studentId}:${day}`]);
+        const [existing] = await tx.query<{ log_id: string }>(
+            `SELECT log_id FROM engagement.practice_logs WHERE tenant_id = $1 AND student_id = $2 AND log_date = $3::date ORDER BY created_at LIMIT 1`,
+            [tenantId, studentId, day]);
+        if (existing) {
+            await tx.query(`UPDATE engagement.practice_logs SET hours = $1, piece = $2, notes = $3, recorded_by_actor_id = $4 WHERE log_id = $5`,
+                [hours, piece, notes, actorId, existing.log_id]);
+            await tx.query(
+                `INSERT INTO audit.compliance_logs (tenant_id, actor_id, action, entity_type, entity_id, correlation_id, details)
+                 VALUES ($1, $2, 'practice.updated', 'student', $3, gen_random_uuid()::text, jsonb_build_object('date', $4::text, 'hours', $5::numeric, 'piece', $6::text))`,
+                [tenantId, actorId, studentId, day, hours, piece]);
+            return { updated: true };
+        }
+        await tx.query('SELECT engagement.fn_practice_log_create($1, $2, $3, $4::date, $5, $6, $7, $8)', [tenantId, guardianId, studentId, day, hours, piece, notes, actorId]);
+        return { updated: false };
+    });
+}
+const practiceTotal = async (tenantId: string, studentId: string) =>
+    Number((await query<{ total: string | null }>(`SELECT SUM(hours)::text AS total FROM engagement.practice_logs WHERE tenant_id = $1 AND student_id = $2`, [tenantId, studentId]))[0]?.total ?? 0);
+
+/** Drill / piece (column VARCHAR(255)) and notes of a practice log, within their limits. */
+function practiceText(piece: unknown, notes: unknown) {
+    return { piece: v.text(piece, 'Drill / piece', { max: 120, optional: true }), notes: v.text(notes, 'Notes', { max: 500, optional: true }) };
 }
 
 /** Home branch of a child, used to route a parent's action to the right branch staff. */
@@ -180,6 +215,19 @@ async function loadHousehold(context: RequestContext, guardianId: string | null)
     let household: Household;
     // Staff preview only households of the students in their batches; with none, the sample household
     const students = await studentIdsInScope(context);
+    if (context.actorRole !== 'Guardian' && guardianId) {
+        v.uuid(guardianId, 'Parent');
+        await requireGuardianInScope(context, guardianId);
+    }
+    if (context.actorRole !== 'Guardian' && !guardianId && context.restrictedBranchId && !students) {
+        // Without a chosen parent, a branch manager starts at a family of their own branch (QA F7-02)
+        const [own] = await query<{ guardian_id: string }>(
+            `SELECT l.guardian_id FROM academics.student_guardian_links l JOIN academics.students s ON s.student_id = l.student_id
+             WHERE s.tenant_id = $1 AND (s.branch_id = $2 OR EXISTS (SELECT 1 FROM academics.enrollments e JOIN academics.batches b ON b.batch_id = e.batch_id
+                   WHERE e.student_id = s.student_id AND b.branch_id = $2)) ORDER BY l.guardian_id LIMIT 1`, [context.tenantId, context.restrictedBranchId]);
+        if (!own) throw Object.assign(new Error('There is no parent in your branch to preview yet.'), { code: 'P0002' });
+        guardianId = own.guardian_id;
+    }
     if (students && !guardianId) {
         const [own] = await query<{ guardian_id: string }>(
             `SELECT l.guardian_id FROM academics.student_guardian_links l JOIN academics.guardians g ON g.guardian_id = l.guardian_id
@@ -193,160 +241,29 @@ async function loadHousehold(context: RequestContext, guardianId: string | null)
         try {
             household = await callFn<Household>('reporting.fn_guardian_household', context.tenantId, guardianId, null);
         } catch (err) {
-            const msg = (err as Error)?.message ?? '';
-            if (msg.includes('Guardian household not found')) {
-                // Staff preview mode in an academy without any guardians registered yet
-                const org = await callFn<{ organization: { name: string; currency: string; academyType: string; branding: { logoUrl: string | null } } } | null>(
-                    'tenant.fn_tenant_get', context.tenantId, context.actorId
-                ).catch(() => null);
-
-                const orgName = org?.organization?.name ?? 'Academy';
-                const currency = org?.organization?.currency ?? 'INR';
-                const academyType = org?.organization?.academyType ?? 'General';
-                const logoUrl = org?.organization?.branding?.logoUrl ?? null;
-
-                household = {
-                    guardianId: 'preview-mode',
-                    householdId: 'PREVIEW',
-                    academicSession: 'Current Academic Session',
-                    guardianName: `${context.actorRole} Preview`,
-                    guardianEmail: '',
-                    organizationName: orgName,
-                    academyType,
-                    currency,
-                    logoUrl,
-                    notices: [
-                        {
-                            noticeId: 'demo-n1',
-                            title: `Welcome to ${orgName} Parent Portal`,
-                            content: 'This is a live preview of how notices, circulars, and announcements appear to parents and guardians.',
-                            noticeType: 'announcement',
-                            priority: 'normal',
-                            publishedAt: new Date().toISOString(),
-                            isPinned: true,
-                            branchName: 'All Branches'
-                        }
-                    ],
-                    achievementBoard: [],
-                    wards: [
-                        {
-                            id: 'demo-ward-1',
-                            name: 'Sample Student',
-                            preferredName: 'Sample',
-                            division: 'Main Division',
-                            track: `${academyType} Track`,
-                            matriculationYear: new Date().getFullYear().toString(),
-                            standing: 'Good Standing',
-                            branchName: 'Main Branch',
-                            enrolledUnits: '2 Units',
-                            enrolledSubjects: 'Foundation, Core',
-                            practiceHours: 12,
-                            practiceCohortDiff: '+10% vs. Cohort Average',
-                            practiceStreakDays: 4,
-                            practiceSuite: { room: 'Studio 1', schedule: 'Regular Schedule' },
-                            weeklyPractice: [
-                                { day: 'Monday', shortDay: 'M', hours: 2 },
-                                { day: 'Tuesday', shortDay: 'T', hours: 2.5 },
-                                { day: 'Wednesday', shortDay: 'W', hours: 2 },
-                                { day: 'Thursday', shortDay: 'T', hours: 1.5 },
-                                { day: 'Friday', shortDay: 'F', hours: 3 },
-                                { day: 'Saturday', shortDay: 'S', hours: 1 },
-                                { day: 'Sunday', shortDay: 'S', hours: 0 },
-                            ],
-                            balance: 2500,
-                            nextDraftAmount: 2500,
-                            nextDraftDate: '1st of Next Month',
-                            paymentMethod: 'UPI / Online Card',
-                            attendanceRate: 95,
-                            sessionsCompleted: 19,
-                            sessionsTotal: 20,
-                            excusedAbsences: 1,
-                            absenceNote: '1 excused absence on record',
-                            nextClassTime: 'Upcoming Session',
-                            primaryMentor: {
-                                name: 'Lead Instructor',
-                                title: 'Senior Faculty',
-                                office: 'Faculty Room',
-                                distinction: 'Faculty Lead',
-                                email: null,
-                            },
-                            featuredEvent: null,
-                            timetable: [
-                                { id: 'tt-1', day: 'Mon', dateNum: 1, time: '10:00 AM – 11:30 AM', studio: 'Studio 1', subject: 'Core Session', faculty: 'Lead Instructor', type: 'Regular' },
-                                { id: 'tt-2', day: 'Wed', dateNum: 3, time: '10:00 AM – 11:30 AM', studio: 'Studio 1', subject: 'Practice Lab', faculty: 'Lead Instructor', type: 'Lab' },
-                            ],
-                            distinctions: [],
-                            invoices: [
-                                {
-                                    id: 'inv-demo-1',
-                                    invoiceNumber: 'INV-DEMO-001',
-                                    billingPeriod: 'Current Month',
-                                    designation: 'Installment 1 of 2: Core Subject Tuition',
-                                    subtitle: 'Paid',
-                                    amount: 2500,
-                                    balance: 0,
-                                    payment_method: 'UPI',
-                                    status: 'settled',
-                                    receipt_number: 'REC-DEMO-001'
-                                },
-                                {
-                                    id: 'inv-demo-2',
-                                    invoiceNumber: 'INV-DEMO-002',
-                                    billingPeriod: 'Next Month',
-                                    designation: 'Installment 2 of 2: Core Subject Tuition',
-                                    subtitle: 'Due next month',
-                                    amount: 2500,
-                                    balance: 2500,
-                                    payment_method: 'Pending Online Checkout',
-                                    status: 'pending',
-                                    receipt_number: ''
-                                }
-                            ],
-                            payments: [
-                                {
-                                    paymentId: 'pay-1',
-                                    receiptNumber: 'REC-DEMO-001',
-                                    paidAt: new Date().toISOString(),
-                                    amount: 2500,
-                                    paymentMethod: 'UPI',
-                                    reference: 'DEMO-TXN-001',
-                                    status: 'completed',
-                                    invoiceNumber: 'INV-DEMO-001',
-                                    designation: 'Installment 1 of 2: Core Subject Tuition'
-                                }
-                            ],
-                            attendanceHistory: [
-                                { date: new Date().toISOString().slice(0, 10), batch: 'Batch A', status: 'present', remarks: 'Present and engaged' },
-                                { date: new Date(Date.now() - 86400000 * 2).toISOString().slice(0, 10), batch: 'Batch A', status: 'present', remarks: 'On time' },
-                                { date: new Date(Date.now() - 86400000 * 5).toISOString().slice(0, 10), batch: 'Batch A', status: 'excused', remarks: 'Approved absence' },
-                            ],
-                            testResults: [
-                                {
-                                    test: { testId: 't-1', title: 'Periodic Assessment', testType: 'Class Test', testDate: new Date().toISOString().slice(0, 10), batchName: 'Batch A', courseTitle: 'Core Subject' },
-                                    subjects: [{ subjectId: 's-1', name: 'Core Subject', maxMarks: 100 }],
-                                    maxTotal: 100,
-                                    summary: { classSize: 20, averagePercentage: 80, highestPercentage: 98 },
-                                    result: {
-                                        total: 92,
-                                        percentage: 92,
-                                        grade: 'A+',
-                                        rank: 2,
-                                        marks: { 's-1': { marks: 92, absent: false, grade: 'A+', remarks: 'Excellent' } }
-                                    }
-                                }
-                            ]
-                        }
-                    ],
-                } as unknown as Household;
-            } else {
-                throw err;
+            // A preview shows a real family only; never made-up sample data (QA F7-08)
+            if (((err as Error)?.message ?? '').includes('Guardian household not found')) {
+                throw Object.assign(new Error('There is no parent to preview yet. Add a parent with a linked student first.'), { code: 'P0002' });
             }
+            throw err;
         }
     }
 
-    if (students && household.guardianId !== 'preview-mode') {
-        household.wards = household.wards.filter(w => students.has(w.id));
+    // A branch manager's preview shows only the children of their branch (QA BUG-P-10: a sibling in another branch showed)
+    const visible = context.actorRole === 'Guardian' ? null : (students ?? await studentIdsVisible(context));
+    if (visible && household.guardianId !== 'preview-mode') {
+        household.wards = household.wards.filter(w => visible.has(w.id));
         if (household.wards.length === 0) throw Object.assign(new Error('This household has no student in a batch assigned to you.'), { code: '42501' });
+    }
+    // A child who has left the academy shows as such, not with a stale standing (QA F7-06)
+    if (household.wards.length > 0) {
+        const left = await query<{ student_id: string; status: string }>(
+            `SELECT student_id, status FROM academics.students WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) AND status IN ('withdrawn', 'completed')`,
+            [context.tenantId, household.wards.map(w => w.id)]);
+        for (const w of household.wards) {
+            const gone = left.find(l => l.student_id === w.id);
+            if (gone) w.standing = gone.status === 'withdrawn' ? 'Withdrawn' : 'Completed';
+        }
     }
     const scope = await staffScope(context);
 
@@ -562,7 +479,15 @@ export async function GET(req: NextRequest) {
             createdAt: row.created_at,
         }));
         const activities = await wardActivities(context.tenantId, wardIds);
+        // A year of attendance for the weekly and monthly views (attendanceHistory keeps only the latest 30)
+        const attendanceRows = wardIds.length === 0 ? [] : await query<{ student_id: string; date: string; batch: string; status: string; remarks: string | null }>(
+            `SELECT ar.student_id, ar.session_date::text AS date, b.name AS batch, ar.status, ar.remarks
+             FROM academics.attendance_records ar JOIN academics.batches b ON b.batch_id = ar.batch_id
+             WHERE ar.tenant_id = $1 AND ar.student_id = ANY($2::uuid[]) AND ar.session_date >= $3::date - 366
+             ORDER BY ar.session_date, b.name`, [context.tenantId, wardIds, await academyToday({ query }, context.tenantId)]);
         for (const ward of household.wards) {
+            (ward as unknown as Record<string, unknown>).attendanceLog = attendanceRows
+                .filter(r => r.student_id === ward.id).map(r => ({ date: r.date.slice(0, 10), batch: r.batch, status: r.status, remarks: r.remarks }));
             (ward as unknown as Record<string, unknown>).activities = activities.get(ward.id) ?? EMPTY_ACTIVITIES;
             ward.scheduledTests = tests.get(ward.id) ?? [];
             ward.practiceLogs = logRows
@@ -589,6 +514,16 @@ export async function GET(req: NextRequest) {
             for (const d of own) { d.photoUrl = photos.get(d.id)?.photo_file_key ?? null; d.bannerUrl = photos.get(d.id)?.banner_file_key ?? null; }
             for (const b of board) { b.photoUrl = photos.get(b.achievementId)?.photo_file_key ?? null; b.bannerUrl = photos.get(b.achievementId)?.banner_file_key ?? null; }
         }
+        // When each notice expires (it stops showing then), so the portal can say so
+        const noticeList = (household.notices ?? []) as Array<{ noticeId?: string; expiresAt?: string | null }>;
+        const noticeIds = noticeList.map(n => n.noticeId).filter((id): id is string => Boolean(id));
+        if (noticeIds.length > 0) {
+            const expiry = await query<{ notice_id: string; expires_at: string | null }>(
+                `SELECT notice_id, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS expires_at
+                 FROM engagement.notices WHERE tenant_id = $1 AND notice_id::text = ANY($2::text[])`, [context.tenantId, noticeIds]);
+            const expiresOf = new Map(expiry.map(r => [r.notice_id, r.expires_at]));
+            for (const n of noticeList) if (n.noticeId) n.expiresAt = expiresOf.get(n.noticeId) ?? null;
+        }
         return ok(context, household);
     } catch (err) {
         return fail(err, context, req);
@@ -601,12 +536,20 @@ export async function POST(req: NextRequest) {
     try {
         const body = await req.json();
         const { action, wardId } = body;
+        // Requests, declarations and payments are the parent's own; staff previewing the portal may only look (QA F7-03)
+        if (context.actorRole !== 'Guardian') {
+            return problem(context, req, 403, 'Forbidden', 'The portal preview is read-only. The parent makes requests and payments from their own sign-in.');
+        }
         const household = await loadHousehold(context, body.guardianId || null);
         const ward = household.wards.find(w => w.id === wardId);
         if (!ward) {
             return problem(context, req, 404, 'Not Found', 'Ward not found in this household.');
         }
         const args = [context.tenantId, household.guardianId, ward.id] as const;
+        // Requests about training are for current students; fees and payments stay open after leaving (QA F7-06)
+        if (['request_absence', 'book_advisory', 'submit_practice_log'].includes(action) && ['Withdrawn', 'Completed'].includes(String(ward.standing ?? ''))) {
+            return problem(context, req, 400, 'Validation Error', `${ward.preferredName} is no longer training at the academy, so this request can't be made.`);
+        }
 
         switch (action) {
             case 'submit_practice_log': {
@@ -617,27 +560,30 @@ export async function POST(req: NextRequest) {
                         .filter((e: any) => e && e.hours !== undefined && e.hours !== null && String(e.hours).trim() !== '' && Number(e.hours) !== 0)
                         .map((e: any) => {
                             const checked = checkPractice(e.date, e.hours, practiceToday);
-                            return { date: checked.day, hours: checked.hours, piece: e?.piece || body.piece || null, notes: e?.notes || body.notes || null };
+                            return { date: checked.day, hours: checked.hours, ...practiceText(e?.piece || body.piece, e?.notes || body.notes) };
                         });
                     if (valid.length === 0) {
                         return problem(context, req, 400, 'Validation Error', 'Enter hours (> 0) for at least one day.');
                     }
-                    let lastResult: { totalHours: number } = { totalHours: 0 };
-                    let sumHours = 0;
-                    for (const entry of valid) {
+                    // The same day twice in one request counts once (the last value wins)
+                    const byDay = new Map(valid.map((entry: { date: string }) => [entry.date, entry]));
+                    let sumHours = 0, updated = 0;
+                    for (const entry of byDay.values() as Iterable<{ date: string; hours: number; piece: string | null; notes: string | null }>) {
                         sumHours += entry.hours;
-                        lastResult = await callFn<{ totalHours: number }>('engagement.fn_practice_log_create',
-                            ...args, entry.date, entry.hours, entry.piece, entry.notes, context.actorId);
+                        if ((await savePracticeDay(...args, entry.date, entry.hours, entry.piece, entry.notes, context.actorId)).updated) updated++;
                     }
                     return ok(context, {
-                        message: `Weekly practice of ${sumHours} hrs across ${valid.length} day(s) logged for ${ward.preferredName}!`,
-                        ...lastResult,
+                        message: `Weekly practice of ${Math.round(sumHours * 10) / 10} hrs across ${byDay.size} day(s) saved for ${ward.preferredName}${updated ? ` (${updated} day${updated === 1 ? '' : 's'} updated, not added again)` : ''}.`,
+                        totalHours: await practiceTotal(context.tenantId, ward.id), updatedDays: updated,
                     });
                 }
                 const { day, hours } = checkPractice(body.date, body.hours, practiceToday);
-                const result = await callFn<{ totalHours: number }>('engagement.fn_practice_log_create',
-                    ...args, day, hours, body.piece || null, body.notes || null, context.actorId);
-                return ok(context, { message: `Practice session of ${hours} hrs logged for ${ward.preferredName}!`, ...result });
+                const text = practiceText(body.piece, body.notes);
+                const saved = await savePracticeDay(...args, day, hours, text.piece, text.notes, context.actorId);
+                return ok(context, {
+                    message: saved.updated ? `Practice for that day updated to ${hours} hrs for ${ward.preferredName}.` : `Practice session of ${hours} hrs logged for ${ward.preferredName}!`,
+                    totalHours: await practiceTotal(context.tenantId, ward.id), updatedDays: saved.updated ? 1 : 0,
+                });
             }
             case 'request_absence': {
                 const fromDate = String(body.fromDate || body.date || '');
@@ -648,8 +594,9 @@ export async function POST(req: NextRequest) {
                     return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
                 };
                 if (!fromDate || !toDate || !String(body.reason || '').trim()) {
-                    return problem(context, req, 400, 'Validation Error', 'fromDate, toDate, and reason are required.');
+                    return problem(context, req, 400, 'Validation Error', 'Choose the dates and give a reason.');
                 }
+                v.requiredText(body.reason, 'Reason', { min: 3, max: 300 });
                 if (!validDate(fromDate) || !validDate(toDate) || toDate < fromDate) {
                     return problem(context, req, 400, 'Validation Error', 'Choose valid dates, with the end date on or after the start date.');
                 }
@@ -823,15 +770,27 @@ export async function POST(req: NextRequest) {
             }
             case 'book_advisory': {
                 if (!body.slotDate || !body.topic) {
-                    return problem(context, req, 400, 'Validation Error', 'slotDate and topic are required.');
+                    return problem(context, req, 400, 'Validation Error', 'Choose a preferred time and enter a topic.');
+                }
+                if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(String(body.slotDate))) {
+                    return problem(context, req, 400, 'Validation Error', 'Choose a valid date and time.');
                 }
                 const slotDay = v.date(body.slotDate, 'Advisory date') as string;
                 if (slotDay < await academyToday({ query }, context.tenantId)) {
                     return problem(context, req, 400, 'Validation Error', 'Choose today or a future date for the advisory session.');
                 }
-                v.requiredText(body.topic, 'Topic', { min: 3, max: 300 });
+                const topic = v.requiredText(body.topic, 'Topic', { min: 3, max: 300 });
+                // The form's time is the academy's local time, not the database server's
+                const [slot] = await query<{ at: string }>(
+                    `SELECT ($1::timestamp AT TIME ZONE COALESCE(NULLIF(timezone, ''), 'Asia/Kolkata'))::text AS at FROM tenant.organizations WHERE tenant_id = $2`,
+                    [body.slotDate, context.tenantId]);
+                // One request per child and time: a second identical one is a double submit (QA F7-09)
+                const [taken] = await query(
+                    `SELECT 1 FROM engagement.advisory_bookings WHERE tenant_id = $1 AND student_id = $2 AND slot_at = $3::timestamptz AND status <> 'cancelled' LIMIT 1`,
+                    [context.tenantId, ward.id, slot.at]);
+                if (taken) return problem(context, req, 409, 'Conflict', `${ward.preferredName} already has an advisory request at this time.`);
                 const result = await callFn<{ mentorName: string; bookingId?: string }>('engagement.fn_advisory_book',
-                    ...args, body.slotDate, body.topic, context.actorId);
+                    ...args, slot.at, topic, context.actorId);
                 await emitNotification({
                     tenantId: context.tenantId, module: 'advisory', eventType: 'advisory.requested',
                     title: 'New advisory request',

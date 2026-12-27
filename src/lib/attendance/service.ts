@@ -4,9 +4,15 @@ import { batchInScope, staffScope } from '@/lib/api/scope';
 import { ensureAttendanceSchema } from '@/lib/attendance/schema';
 import { academyToday } from '@/lib/billing/course-period';
 import { notifyGuardians } from '@/lib/notifications/service';
-import { invalid, date as validDate } from '@/lib/api/validate';
+import { invalid, date as validDate, text, time, uuid } from '@/lib/api/validate';
 
 const forbidden = (message: string) => Object.assign(new Error(message), { code: '42501' });
+
+const REMARKS_MAX = 250;
+/** Remarks are trimmed and capped (the UI uses the same maxLength); a blank note is stored as NULL. */
+const cleanRemarks = (value: unknown) => text(value, 'Remarks', { max: REMARKS_MAX, optional: true });
+/** Optional HH:MM(:SS) time; empty means "not given". */
+const optionalTime = (value: unknown, label: string) => (value === undefined || value === null || value === '' ? null : time(value, label));
 
 /** Every record must carry one of the known statuses; nothing is silently turned into "present". */
 function requireStatus(raw: string | null | undefined): AttendanceStatus {
@@ -269,6 +275,12 @@ export async function getStudentDaily(
     const recordMap = new Map(records.map(r => [`${r.batch_id}:${r.student_id}`, r]));
     const rateMap = new Map(rateRows.map(r => [r.student_id, { marked: r.marked, weighted: Number(r.weighted) }]));
 
+    // Absences the academy approved for this day, so the coach sees them while taking the roll (QA F7-14)
+    const approved = new Map((await query<{ student_id: string; reason: string | null }>(
+        `SELECT DISTINCT ON (student_id) student_id, reason FROM academics.absence_requests
+         WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) AND absence_date = $3::date AND status = 'approved'`,
+        [context.tenantId, studentIds, params.date])).map(r => [r.student_id, r.reason]));
+
     const rows = eligible.map(e => {
         const rec = recordMap.get(`${e.batch_id}:${e.student_id}`);
         const rateInfo = rateMap.get(e.student_id) ?? { marked: 0, weighted: 0 };
@@ -293,6 +305,8 @@ export async function getStudentDaily(
             sessionsMarked: rateInfo.marked,
             sessionsAttended: rateInfo.weighted,
             attendanceRate: rateInfo.marked > 0 ? Math.round((rateInfo.weighted / rateInfo.marked) * 100) : null,
+            approvedAbsence: approved.has(e.student_id),
+            approvedAbsenceReason: approved.get(e.student_id) ?? null,
         };
     });
 
@@ -934,7 +948,13 @@ export async function saveStudentAttendance(
     if (!(await batchInScope(context, params.batchId))) {
         throw forbidden('This batch is not available to you.');
     }
+    // No attendance before the batch began (QA BUG-A-04/S-08: a date 400 days back was accepted)
+    const [batchStart] = await query<{ start_date: string | null }>(`SELECT start_date::text FROM academics.batches WHERE tenant_id = $1 AND batch_id = $2::uuid`, [context.tenantId, params.batchId]);
+    if (batchStart?.start_date && params.sessionDate < batchStart.start_date) {
+        invalid(`Attendance cannot be recorded before the batch started (${batchStart.start_date}).`);
+    }
     const statuses = params.records.map(item => requireStatus(item.status));
+    const remarksList = params.records.map(item => cleanRemarks(item.remarks));
 
     const subjectId = params.subjectId && params.subjectId !== 'all' ? params.subjectId : null;
     let savedCount = 0;
@@ -942,11 +962,14 @@ export async function saveStudentAttendance(
 
     for (const [index, item] of params.records.entries()) {
         const status = statuses[index];
+        const remarks = remarksList[index];
         const enrolled = await query<{ enrollment_id: string }>(
             `SELECT e.enrollment_id
              FROM academics.enrollments e
              WHERE e.tenant_id = $1 AND e.batch_id = $2::uuid AND e.student_id = $3::uuid
                AND e.status IN ('enrolled', 'confirmed', 'active', 'approved')
+               -- A withdrawn student is not marked, even with an enrollment left open from before (QA retest #13)
+               AND NOT EXISTS (SELECT 1 FROM academics.students ws WHERE ws.student_id = e.student_id AND ws.status = 'withdrawn')
                AND ($4::uuid IS NULL OR EXISTS (
                    SELECT 1 FROM academics.enrollment_subjects es
                    WHERE es.enrollment_id = e.enrollment_id AND es.subject_id = $4::uuid AND es.status = 'active'
@@ -974,9 +997,9 @@ export async function saveStudentAttendance(
                 `UPDATE academics.attendance_records
                  SET status = $1, remarks = $2, recorded_by_actor_id = $3, updated_at = clock_timestamp()
                  WHERE attendance_id = $4::uuid AND tenant_id = $5`,
-                [status, item.remarks || null, context.actorId, existing[0].attendance_id, context.tenantId]
+                [status, remarks, context.actorId, existing[0].attendance_id, context.tenantId]
             );
-            if (existing[0].status !== status || (existing[0].remarks || null) !== (item.remarks || null)) {
+            if (existing[0].status !== status || (existing[0].remarks || null) !== remarks) {
                 await query(
                     `INSERT INTO audit.compliance_logs (tenant_id, actor_id, action, entity_type, entity_id, correlation_id, details)
                      VALUES ($1, $2, 'attendance.updated', 'student', $3, gen_random_uuid()::text, $4::jsonb)`,
@@ -991,7 +1014,7 @@ export async function saveStudentAttendance(
                             previousStatus: existing[0].status,
                             newStatus: status,
                             previousRemarks: existing[0].remarks,
-                            newRemarks: item.remarks || null,
+                            newRemarks: remarks,
                         }),
                     ]
                 );
@@ -1008,7 +1031,7 @@ export async function saveStudentAttendance(
                     item.studentId,
                     params.sessionDate,
                     status,
-                    item.remarks || null,
+                    remarks,
                     context.actorId,
                 ]
             );
@@ -1063,14 +1086,56 @@ export async function saveStaffAttendance(
         invalid(`Attendance cannot be recorded for a future date (${params.sessionDate}).`);
     }
 
-    let savedCount = 0;
+    // Every record is checked before anything is written, so one bad row does not leave the day half-saved
+    const checked = [];
     for (const r of params.records) {
+        if (!r || typeof r !== 'object') invalid('Each staff attendance record must be an object.');
         if (!r.userId || !r.status) continue;
+        const userId = uuid(r.userId, 'Staff member') as string;
         const status = requireStatus(r.status);
-        const existing = await query<{ status: string; remarks: string | null }>(
-            `SELECT status, remarks FROM tenant.staff_attendance_records WHERE tenant_id = $1 AND user_id = $2::uuid AND session_date = $3::date`,
-            [context.tenantId, r.userId, params.sessionDate]
+        const checkIn = optionalTime(r.checkInTime, 'Check-in time');
+        const checkOut = optionalTime(r.checkOutTime, 'Check-out time');
+        const remarks = cleanRemarks(r.remarks);
+
+        // Only active staff memberships of this tenant (never Guardians) can be marked
+        const members = await query<{ branch_id: string | null }>(
+            `SELECT branch_id FROM tenant.memberships
+             WHERE tenant_id = $1 AND user_id = $2::uuid AND is_active AND role <> 'Guardian'`,
+            [context.tenantId, userId]
         );
+        if (members.length === 0) invalid('Staff member not found.');
+        // A branch-restricted user sees staff of their own branch and tenant-wide staff (as fn_staff_list does)
+        const restricted = context.restrictedBranchId;
+        const member = restricted ? members.find(m => !m.branch_id || m.branch_id === restricted) : members.find(m => m.branch_id) ?? members[0];
+        if (!member) throw forbidden('This staff member is not in your branch.');
+
+        // The branch comes from the staff member (or the user's own branch), never blindly from the body
+        let branchId = member.branch_id ?? restricted ?? null;
+        if (!branchId && r.branchId) {
+            const requested = uuid(r.branchId, 'Branch') as string;
+            const [branch] = await query<{ branch_id: string }>(
+                `SELECT branch_id FROM tenant.branches WHERE tenant_id = $1 AND branch_id = $2::uuid`, [context.tenantId, requested]);
+            if (!branch) invalid('Branch not found.');
+            branchId = branch.branch_id;
+        } else if (restricted && r.branchId && r.branchId !== restricted) {
+            throw forbidden('You can only record attendance for your own branch.');
+        }
+
+        const existing = await query<{ status: string; remarks: string | null; check_in_time: string | null; check_out_time: string | null }>(
+            `SELECT status, remarks, check_in_time::text, check_out_time::text
+             FROM tenant.staff_attendance_records WHERE tenant_id = $1 AND user_id = $2::uuid AND session_date = $3::date`,
+            [context.tenantId, userId, params.sessionDate]
+        );
+        // The upsert keeps a saved time when none is sent, so compare against what the row will end up with
+        const finalIn = (checkIn ?? existing[0]?.check_in_time ?? null)?.slice(0, 5) ?? null;
+        const finalOut = (checkOut ?? existing[0]?.check_out_time ?? null)?.slice(0, 5) ?? null;
+        if (finalIn && finalOut && finalOut <= finalIn) invalid('Check-out time must be after check-in time.');
+        checked.push({ userId, status, checkIn, checkOut, remarks, branchId, existing });
+    }
+
+    let savedCount = 0;
+    for (const r of checked) {
+        const { status, existing } = r;
 
         await query(
             `INSERT INTO tenant.staff_attendance_records (
@@ -1086,13 +1151,13 @@ export async function saveStaffAttendance(
                 updated_at = clock_timestamp()`,
             [
                 context.tenantId,
-                r.branchId || null,
+                r.branchId,
                 r.userId,
                 params.sessionDate,
                 status,
-                r.checkInTime || null,
-                r.checkOutTime || null,
-                r.remarks || null,
+                r.checkIn,
+                r.checkOut,
+                r.remarks,
                 context.actorId,
             ]
         );

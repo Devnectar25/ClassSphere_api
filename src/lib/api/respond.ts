@@ -21,6 +21,7 @@ const CLIENT_ERRORS: Record<string, [number, string]> = {
     '22007': [400, 'Validation Error'], // invalid datetime format
     '22008': [400, 'Validation Error'], // datetime out of range
     '22003': [400, 'Validation Error'], // numeric out of range
+    '22001': [400, 'Validation Error'], // text longer than its column (a fallback: routes check lengths themselves)
     '22023': [400, 'Validation Error'], // invalid parameter value (business rule)
     '23502': [400, 'Validation Error'], // not-null violation
     '23514': [400, 'Validation Error'], // check violation
@@ -44,7 +45,9 @@ export function fail(err: unknown, context: Correlated, req: NextRequest) {
     const code = (err as { code?: string }).code;
     const mapped = code ? CLIENT_ERRORS[code] : undefined;
     if (mapped) {
-        return problem(context, req, mapped[0], mapped[1], (err as Error).message);
+        // The database's own wording names column types; say it plainly instead
+        const detail = code === '22001' ? 'A value is too long. Shorten it and try again.' : (err as Error).message;
+        return problem(context, req, mapped[0], mapped[1], detail);
     }
     // Errors thrown in route/lib code with an explicit client status, e.g. Object.assign(new Error(msg), { status: 404 })
     const status = (err as { status?: unknown }).status;

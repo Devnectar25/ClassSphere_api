@@ -3,7 +3,7 @@ import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
-import { notifyGuardians } from '@/lib/notifications/service';
+import { emitNotification, notifyGuardians } from '@/lib/notifications/service';
 import * as v from '@/lib/api/validate';
 import { academyToday } from '@/lib/billing/course-period';
 import { writeAudit } from '@/lib/billing/credit-ledger';
@@ -24,6 +24,22 @@ function image(value: unknown, label: string) {
 
 const LEVELS = ['Institute', 'City', 'District', 'State', 'National', 'International'];
 const VISIBILITY = ['public', 'batch', 'guardian', 'private'];
+
+/** The editable fields, checked the same way on create and edit. An award is given on or before today, academy timezone (QA S-027). */
+async function achievementFields(body: Record<string, unknown>, tenantId: string) {
+    const title = v.requiredText(body.title, 'Achievement title', { min: 2, max: 200 });
+    const category = v.requiredText(body.category, 'Category', { max: 100 });
+    const level = v.requiredText(body.level ?? 'Institute', 'Level', { max: 50 });
+    if (!LEVELS.includes(level)) v.invalid(`Level must be one of: ${LEVELS.join(', ')}.`);
+    const visibility = v.requiredText(body.visibility ?? 'public', 'Visibility', { max: 20 });
+    if (!VISIBILITY.includes(visibility)) v.invalid(`Visibility must be one of: ${VISIBILITY.join(', ')}.`);
+    const awardDate = v.date(body.awardDate, 'Award date') as string;
+    if (awardDate > await academyToday({ query }, tenantId)) v.invalid("Award date can't be in the future.");
+    const issuer = v.requiredText(body.issuer, 'Awarding body', { max: 150 });
+    const grade = v.text(body.grade, 'Grade', { max: 50, optional: true });
+    const remarks = v.text(body.remarks, 'Remarks', { max: 2000, optional: true });
+    return { title, category, level, visibility, awardDate, issuer, grade, remarks };
+}
 
 export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
@@ -52,35 +68,26 @@ export async function POST(req: NextRequest) {
     if (context instanceof Response) return context;
 
     try {
-        const { studentId, title, category, level, visibility, awardDate, issuer, grade, remarks, photoUrl, bannerUrl } = await req.json();
-
-        if (!studentId || !title || !category) {
-            return problem(context, req, 400, 'Validation Error', 'studentId, title, and category are required.');
-        }
-        // An award is given on or before today (academy timezone) (QA S-027)
-        if (awardDate) {
-            const day = v.date(awardDate, 'Award date') as string;
-            if (day > await academyToday({ query }, context.tenantId)) {
-                return problem(context, req, 400, 'Validation Error', "Award date can't be in the future.");
-            }
-        }
-
-        const cleanPhoto = image(photoUrl, 'Achievement photo');
-        const cleanBanner = image(bannerUrl, 'Banner image');
-
+        const body = await req.json();
+        const studentId = v.uuid(body.studentId, 'Student') as string;
+        // Scope first, as in PUT: a user who cannot reach the student learns nothing from validation messages
         await requireStudentInScope(context, studentId);
+        const { title, category, level, visibility, awardDate, issuer, grade, remarks } = await achievementFields(body, context.tenantId);
+        const cleanPhoto = image(body.photoUrl, 'Achievement photo');
+        const cleanBanner = image(body.bannerUrl, 'Banner image');
+
         const result = await callFn<{ achievementId?: string }>(
             'engagement.fn_achievement_create',
             context.tenantId,
             studentId,
             title,
             category,
-            level || 'Institute',
-            visibility || 'public',
-            awardDate || null,
-            issuer || null,
-            grade || null,
-            remarks || null,
+            level,
+            visibility,
+            awardDate,
+            issuer,
+            grade,
+            remarks,
             context.actorId
         );
 
@@ -96,6 +103,15 @@ export async function POST(req: NextRequest) {
             title: 'New achievement 🏆',
             message: `Congratulations! "${String(title).slice(0, 120)}" has been added to your child's achievements.`,
             entityType: 'achievement', entityId: result?.achievementId ?? null, createdBy: context.actorId,
+        });
+        const [who] = await query<{ name: string; branch_id: string | null }>(
+            `SELECT concat_ws(' ', first_name, last_name) AS name, branch_id FROM academics.students WHERE tenant_id = $1 AND student_id = $2`,
+            [context.tenantId, studentId]);
+        await emitNotification({
+            tenantId: context.tenantId, branchId: who?.branch_id ?? null, module: 'achievements', eventType: 'achievement.added',
+            title: 'Achievement added', message: `"${String(title).slice(0, 120)}" has been added for ${who?.name ?? 'a student'}.`,
+            entityType: 'achievement', entityId: result?.achievementId ?? null,
+            link: result?.achievementId ? `/dashboard/achievements?focus=${result.achievementId}` : '/dashboard/achievements', createdBy: context.actorId,
         });
 
         return ok(context, result, 201);
@@ -119,17 +135,7 @@ export async function PUT(req: NextRequest) {
         if (!current) return problem(context, req, 404, 'Not Found', 'Achievement not found.');
         await requireStudentInScope(context, current.student_id);
 
-        const title = v.requiredText(body.title, 'Achievement title', { min: 2, max: 200 });
-        const category = v.requiredText(body.category, 'Category', { max: 100 });
-        const level = v.requiredText(body.level ?? 'Institute', 'Level', { max: 50 });
-        if (!LEVELS.includes(level)) v.invalid(`Level must be one of: ${LEVELS.join(', ')}.`);
-        const visibility = v.requiredText(body.visibility ?? 'public', 'Visibility', { max: 20 });
-        if (!VISIBILITY.includes(visibility)) v.invalid(`Visibility must be one of: ${VISIBILITY.join(', ')}.`);
-        const awardDate = v.date(body.awardDate, 'Award date') as string;
-        if (awardDate > await academyToday({ query }, context.tenantId)) v.invalid("Award date can't be in the future.");
-        const issuer = v.requiredText(body.issuer, 'Awarding body', { max: 150 });
-        const grade = v.text(body.grade, 'Grade', { max: 50, optional: true });
-        const remarks = v.text(body.remarks, 'Remarks', { max: 2000, optional: true });
+        const { title, category, level, visibility, awardDate, issuer, grade, remarks } = await achievementFields(body, context.tenantId);
         const photo = body.photoUrl === undefined ? undefined : image(body.photoUrl, 'Achievement photo');
         const banner = body.bannerUrl === undefined ? undefined : image(body.bannerUrl, 'Banner image');
 

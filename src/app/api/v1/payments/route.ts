@@ -8,6 +8,13 @@ import {
     processCoursePayment
 } from '@/lib/billing/fee-installments';
 import { emitNotification, notifyGuardians } from '@/lib/notifications/service';
+import * as v from '@/lib/api/validate';
+
+/** Methods offered by the Dues page and the Invoices page (PaymentMethodSelect); a missing method means Cash. */
+const PAYMENT_METHODS = new Set(['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Card', 'BankWire', 'Razorpay', 'Razorpay AutoPay']);
+
+/** Days between two YYYY-MM-DD dates. */
+const daysBetween = (from: string, to: string) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
 
 /**
  * Payments & Receipts API
@@ -61,21 +68,31 @@ export async function POST(req: NextRequest) {
     try {
         const body = await req.json();
         const {
-            studentId: reqStudentId,
-            invoiceId,
-            enrollmentId,
             courseTitle,
             amount,
-            paymentMethod,
-            paymentReference,
-            paymentDate,
             gatewayOrderId,
             gatewayPaymentId
         } = body;
+        const reqStudentId = v.uuid(body.studentId, 'Student', { optional: true });
+        const invoiceId = v.uuid(body.invoiceId, 'Invoice', { optional: true }) ?? undefined;
+        const enrollmentId = v.uuid(body.enrollmentId, 'Enrollment', { optional: true });
 
         const numAmount = Number(amount);
         if (!numAmount || isNaN(numAmount) || numAmount <= 0) {
             return problem(context, req, 400, 'Validation Error', 'A positive payment amount is required.');
+        }
+        const paymentMethod = v.text(body.paymentMethod, 'Payment method', { max: 50, optional: true }) ?? 'Cash';
+        if (!PAYMENT_METHODS.has(paymentMethod)) {
+            return problem(context, req, 400, 'Validation Error', `Payment method must be one of: ${[...PAYMENT_METHODS].join(', ')}.`);
+        }
+        // Refused rather than cut: a shortened cheque or UTR number would not match the bank's record
+        const paymentReference = v.text(body.paymentReference, 'Payment reference', { max: 100, optional: true });
+        const paymentDate = v.date(body.paymentDate, 'Payment date', { optional: true });
+        if (paymentDate) {
+            const today = v.todayIn();
+            // One day of leeway, as in postCoursePayment, for a payer in a timezone ahead of the academy
+            if (daysBetween(today, paymentDate) > 1) return problem(context, req, 400, 'Validation Error', 'Payment date cannot be in the future.');
+            if (daysBetween(paymentDate, today) > 366) return problem(context, req, 400, 'Validation Error', 'Payment date cannot be more than a year ago.');
         }
 
         let effectiveStudentId = reqStudentId;
@@ -110,13 +127,13 @@ export async function POST(req: NextRequest) {
         const result = await processCoursePayment({
             tenantId: context.tenantId,
             studentId: effectiveStudentId,
-            enrollmentId: enrollmentId || null,
+            enrollmentId,
             courseTitle,
             invoiceId,
             amount: numAmount,
-            paymentMethod: paymentMethod || 'Cash',
+            paymentMethod,
             paymentReference: paymentReference || `OFFLINE-${effectiveStudentId.slice(0, 8)}-${Date.now()}`,
-            paymentDate,
+            paymentDate: paymentDate ?? undefined,
             gatewayOrderId,
             gatewayPaymentId,
             idempotencyKey: context.idempotencyKey,

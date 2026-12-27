@@ -6,21 +6,68 @@ import { staffScope } from '@/lib/api/scope';
 import { emitNotification } from '@/lib/notifications/service';
 import * as v from '@/lib/api/validate';
 
-const DUPLICATE_CODE = { courses_tenant_id_code_key: 'A course with this code already exists. Choose a different code.' };
+const DUPLICATE_CODE = {
+    courses_tenant_id_code_key: 'A course with this code already exists. Choose a different code.',
+    course_subjects_course_id_name_key: 'This subject already exists in this course.',
+};
+
+/** courses.tuition_amount and course_subjects.fee_amount are NUMERIC(10,2). */
+const MAX_FEE = 99_999_999.99;
+const SUBJECT_NAME_MAX = 150; // course_subjects.name VARCHAR(150)
+const BILLING_PERIODS = ['monthly', 'term', 'annual'];
+const hasAtMost2Decimals = (n: number) => Math.abs(Math.round(n * 100) - n * 100) < 1e-6;
+
+function money(value: unknown, label: string): number {
+    const n = v.num(value, label, { min: 0, max: MAX_FEE }) as number;
+    if (!hasAtMost2Decimals(n)) v.invalid(`${label} can have at most 2 decimal places.`);
+    return n;
+}
+
+/** Numeric completion-policy keys with the same ranges as the course form. */
+const POLICY_NUMBERS: Record<string, { label: string; min: number; max: number; integer?: boolean }> = {
+    minAttendancePct: { label: 'Minimum attendance (%)', min: 1, max: 100 },
+    requiredAssessments: { label: 'Required assessments', min: 0, max: 50, integer: true },
+    minPassingMarks: { label: 'Minimum passing marks (%)', min: 1, max: 100 },
+    requiredSessions: { label: 'Required sessions', min: 0, max: 500, integer: true },
+};
+const POLICY_FLAGS = ['enabled', 'requireApproval', 'checkAttendance', 'checkAssessments', 'checkMarks', 'checkSessions', 'checkDuration'];
+
+/** Validated completion policy (only known keys are kept); undefined when the request does not change it. */
+function readCompletionPolicy(raw: unknown): Record<string, number | boolean> | undefined {
+    if (raw === undefined) return undefined;
+    if (raw === null) return {};
+    if (typeof raw !== 'object' || Array.isArray(raw)) v.invalid('Completion policy must be an object.');
+    const src = raw as Record<string, unknown>;
+    const policy: Record<string, number | boolean> = {};
+    for (const [key, opts] of Object.entries(POLICY_NUMBERS)) {
+        if (src[key] !== undefined && src[key] !== null) policy[key] = v.num(src[key], opts.label, opts) as number;
+    }
+    for (const key of POLICY_FLAGS) {
+        if (src[key] === undefined || src[key] === null) continue;
+        if (typeof src[key] !== 'boolean') v.invalid(`Completion policy setting "${key}" must be true or false.`);
+        policy[key] = src[key] as boolean;
+    }
+    return policy;
+}
 
 /** Course fields checked before anything is written, so a bad request never leaves a half-created course. */
 async function readCourseExtras(tenantId: string, body: Record<string, unknown>) {
     v.requiredText(body.title, 'Course title', { min: 2, max: 200 });
     v.requiredText(body.category, 'Category', { max: 100 });
     const durationMonths = v.num(body.durationMonths, 'Duration (months)', { min: 1, max: 120, integer: true, optional: true });
-    v.num(body.tuitionAmount ?? 0, 'Total course fee', { min: 0, max: 9_999_999_999 });
+    const tuitionAmount = money(body.tuitionAmount ?? 0, 'Total course fee');
+    const billingPeriod = v.text(body.billingPeriod, 'Billing period', { max: 30, optional: true })?.toLowerCase() ?? 'monthly';
+    if (!BILLING_PERIODS.includes(billingPeriod)) v.invalid('Billing period must be monthly, term or annual.');
+    // Refused rather than silently cut to 50 characters
+    const ageGroup = v.text(body.ageGroup, 'Age group', { max: 50, optional: true });
+    const completionPolicy = readCompletionPolicy(body.completionPolicy);
     const startDate = v.date(body.startDate, 'Start date', { optional: true });
     const branchId = body.branchId && body.branchId !== 'all' ? v.uuid(body.branchId, 'Branch') : null;
     if (branchId) {
         const [b] = await query(`SELECT 1 FROM tenant.branches WHERE branch_id = $1 AND tenant_id = $2`, [branchId, tenantId]);
         if (!b) v.invalid('The selected branch does not exist.');
     }
-    return { durationMonths, startDate, branchId };
+    return { durationMonths, tuitionAmount, billingPeriod, ageGroup, completionPolicy, startDate, branchId };
 }
 
 // academics.courses.age_group comes from migration 034 (it was added at runtime before)
@@ -87,23 +134,39 @@ function parseAndValidateSubjects(
 
         if (typeof item === 'string') {
             name = item.trim();
-        } else if (item && typeof item === 'object') {
+        } else if (item && typeof item === 'object' && !Array.isArray(item)) {
             const obj = item as Record<string, unknown>;
+            if (obj.name !== undefined && obj.name !== null && typeof obj.name !== 'string') {
+                return { error: 'Each subject name must be text.' };
+            }
             name = String(obj.name ?? '').trim();
             if (obj.feeAmount !== undefined || obj.fee_amount !== undefined) {
                 hasExplicitFee = true;
-                feeAmount = Number(obj.feeAmount ?? obj.fee_amount ?? 0);
+                const rawFee = obj.feeAmount ?? obj.fee_amount ?? 0;
+                // Number(true) or Number([5]) would pass as a fee
+                feeAmount = typeof rawFee === 'number' || typeof rawFee === 'string' ? Number(rawFee === '' ? 0 : rawFee) : NaN;
             }
+        } else {
+            return { error: 'Each subject must be a name or an object with a name and fee.' };
         }
-        if (!name) continue;
+        if (!name) continue; // blank rows are skipped, never saved as an empty subject
+        if (name.length > SUBJECT_NAME_MAX) {
+            return { error: `Subject name '${name.slice(0, 30)}…' must be ${SUBJECT_NAME_MAX} characters or fewer.` };
+        }
         const key = name.toLowerCase();
         if (seen.has(key)) {
             return { error: `Duplicate subject '${name}' is not allowed within the same course.` };
         }
         seen.add(key);
 
-        if (!Number.isFinite(feeAmount) || feeAmount < 0) {
+        if (!Number.isFinite(feeAmount)) {
+            return { error: `Subject fee for '${name}' must be a number.` };
+        }
+        if (feeAmount < 0) {
             return { error: `Subject fee for '${name}' cannot be negative.` };
+        }
+        if (feeAmount > MAX_FEE || !hasAtMost2Decimals(feeAmount)) {
+            return { error: `Subject fee for '${name}' must be at most 99,999,999.99 with no more than 2 decimal places.` };
         }
         subjects.push({ name, feeAmount: Math.round(feeAmount * 100) / 100, hasExplicitFee });
     }
@@ -125,11 +188,12 @@ export async function POST(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const body = await req.json();
-        const { title, code, category, level, ageGroup, tuitionAmount, billingPeriod, description, subjects, isActive, completionPolicy } = body;
-        if (!title?.trim() || !code?.trim() || !category?.trim()) {
+        const { title, code, category, level, description, subjects, isActive } = body;
+        // typeof checks first: a number or object here would otherwise throw on .trim() (500)
+        if (typeof title !== 'string' || typeof code !== 'string' || typeof category !== 'string' || !title.trim() || !code.trim() || !category.trim()) {
             return problem(context, req, 400, 'Validation Error', 'Course title, code and category are required.');
         }
-        const { durationMonths, startDate: safeStartDate, branchId } = await readCourseExtras(context.tenantId, body);
+        const { durationMonths, tuitionAmount, billingPeriod, ageGroup: safeAgeGroup, completionPolicy, startDate: safeStartDate, branchId } = await readCourseExtras(context.tenantId, body);
 
         const cleanCode = String(code).trim().toUpperCase();
         if (cleanCode.length < 1 || cleanCode.length > 30) {
@@ -147,10 +211,7 @@ export async function POST(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'Course level contains invalid characters.');
         }
 
-        const numericTuition = Number(tuitionAmount ?? 0);
-        if (!Number.isFinite(numericTuition) || numericTuition < 0) {
-            return problem(context, req, 400, 'Validation Error', 'Total course fee cannot be negative.');
-        }
+        const numericTuition = tuitionAmount;
 
         const parsed = parseAndValidateSubjects(subjects, numericTuition, isActive !== false);
         if ('error' in parsed) {
@@ -161,18 +222,17 @@ export async function POST(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'Add at least one subject to the course.');
         }
         const safeBranchId = context.restrictedBranchId || branchId;
-        const safeAgeGroup = ageGroup !== undefined && ageGroup !== null && String(ageGroup).trim() ? String(ageGroup).trim().slice(0, 50) : null;
         // One transaction: the course, its branch/dates and subject fees are saved together or not at all
         const result = await withTransaction(async tx => {
             const [row] = await tx.query<{ result: { courseId?: string; course_id?: string } }>(
                 'SELECT academics.fn_course_create($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) AS result',
                 [context.tenantId, title.trim(), cleanCode, category.trim(), cleanLevel, durationMonths,
-                    numericTuition, billingPeriod || 'monthly', description || null, subjectList, context.actorId]);
+                    numericTuition, billingPeriod, description || null, subjectList, context.actorId]);
             const courseId = row?.result?.courseId ?? row?.result?.course_id;
             if (courseId) {
                 await tx.query(
                     'UPDATE academics.courses SET is_active = COALESCE($1, is_active), branch_id = $2, start_date = $3, age_group = $4, completion_policy = CASE WHEN $5::boolean THEN $6::jsonb ELSE completion_policy END WHERE course_id = $7 AND tenant_id = $8',
-                    [typeof isActive === 'boolean' ? isActive : null, safeBranchId, safeStartDate, safeAgeGroup, completionPolicy !== undefined, JSON.stringify(completionPolicy || {}), courseId, context.tenantId]
+                    [typeof isActive === 'boolean' ? isActive : null, safeBranchId, safeStartDate, safeAgeGroup, completionPolicy !== undefined, JSON.stringify(completionPolicy ?? {}), courseId, context.tenantId]
                 );
                 for (const sub of parsed.subjects) {
                     await tx.query(
@@ -213,22 +273,28 @@ export async function PUT(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const body = await req.json();
-        const { courseId, subject } = body;
-        if (!courseId) {
-            return problem(context, req, 400, 'Validation Error', 'courseId is required.');
-        }
+        const courseId = v.uuid(body.courseId, 'Course ID') as string;
 
-        // Backward compatibility: subject-only addition
-        if (subject && !body.title) {
-            return ok(context, await callFn('academics.fn_course_subject_add', context.tenantId, courseId, subject.trim(), context.actorId), 200);
+        // Backward compatibility: subject-only addition (a blank or non-text subject is refused, never inserted)
+        if ('subject' in body && !body.title) {
+            const subjectName = v.requiredText(body.subject, 'Subject name', { min: 1, max: SUBJECT_NAME_MAX });
+            const [course] = await query(`SELECT 1 FROM academics.courses WHERE course_id = $1 AND tenant_id = $2`, [courseId, context.tenantId]);
+            if (!course) return problem(context, req, 404, 'Not Found', 'Course not found.');
+            // The table's UNIQUE (course_id, name) is case-sensitive: "Maths" and "maths" would both be stored
+            const [dup] = await query(
+                `SELECT 1 FROM academics.course_subjects WHERE course_id = $1 AND tenant_id = $2 AND LOWER(TRIM(name)) = LOWER($3) LIMIT 1`,
+                [courseId, context.tenantId, subjectName]);
+            if (dup) return problem(context, req, 409, 'Conflict', `Subject "${subjectName}" already exists in this course.`);
+            return ok(context, await callFn('academics.fn_course_subject_add', context.tenantId, courseId, subjectName, context.actorId), 200);
         }
 
         // Full course update
-        const { title, code, category, level, ageGroup, tuitionAmount, billingPeriod, description, isActive, subjects, branchId, startDate, completionPolicy } = body;
-        if (!title?.trim() || !code?.trim() || !category?.trim()) {
+        const { title, code, category, level, ageGroup, description, isActive, subjects, branchId, startDate } = body;
+        // typeof checks first: a number or object here would otherwise throw on .trim() (500)
+        if (typeof title !== 'string' || typeof code !== 'string' || typeof category !== 'string' || !title.trim() || !code.trim() || !category.trim()) {
             return problem(context, req, 400, 'Validation Error', 'Course title, code and category are required.');
         }
-        const { durationMonths } = await readCourseExtras(context.tenantId, body);
+        const { durationMonths, tuitionAmount, billingPeriod, ageGroup: cleanAgeGroup, completionPolicy } = await readCourseExtras(context.tenantId, body);
 
         const cleanCode = String(code).trim().toUpperCase();
         if (cleanCode.length < 1 || cleanCode.length > 30) {
@@ -246,10 +312,7 @@ export async function PUT(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'Course level contains invalid characters.');
         }
 
-        const numericTuition = Number(tuitionAmount ?? 0);
-        if (!Number.isFinite(numericTuition) || numericTuition < 0) {
-            return problem(context, req, 400, 'Validation Error', 'Total course fee cannot be negative.');
-        }
+        const numericTuition = tuitionAmount;
 
         let subjectList: string[] | null = null;
         let parsedSubjects: ParsedSubjectInput[] = [];
@@ -280,11 +343,13 @@ export async function PUT(req: NextRequest) {
             [courseId, context.tenantId]
         );
 
+        // Left out of the request, the status stays as saved (QA BUG-A-13: a draft course became active)
+        const [savedStatus] = typeof isActive === 'boolean' ? [] : await query<{ is_active: boolean }>(`SELECT is_active FROM academics.courses WHERE course_id = $1 AND tenant_id = $2`, [courseId, context.tenantId]);
         const result = await callFn('academics.fn_course_update',
             context.tenantId, courseId, title.trim(), cleanCode, category.trim(), cleanLevel,
             durationMonths ? Number(durationMonths) : null,
-            numericTuition, billingPeriod || 'monthly', description || null,
-            typeof isActive === 'boolean' ? isActive : true, subjectList, context.actorId
+            numericTuition, billingPeriod, description || null,
+            typeof isActive === 'boolean' ? isActive : (savedStatus?.is_active ?? true), subjectList, context.actorId
         );
 
         if (parsedSubjects.length > 0) {
@@ -321,7 +386,7 @@ export async function PUT(req: NextRequest) {
             }
             const safeBranchId = context.restrictedBranchId || (branchId && branchId !== 'all' ? String(branchId).trim() : null);
             const safeStartDate = startDate && String(startDate).trim() ? String(startDate).trim() : null;
-            const safeAgeGroup = ageGroup !== undefined && ageGroup !== null && String(ageGroup).trim() ? String(ageGroup).trim().slice(0, 50) : null;
+            const safeAgeGroup = cleanAgeGroup;
             await query(
                 `UPDATE academics.courses 
                  SET branch_id = CASE WHEN $1::boolean THEN $2::uuid ELSE branch_id END,
@@ -333,7 +398,7 @@ export async function PUT(req: NextRequest) {
                     branchId !== undefined, safeBranchId,
                     startDate !== undefined, safeStartDate,
                     ageGroup !== undefined, safeAgeGroup,
-                    completionPolicy !== undefined, JSON.stringify(completionPolicy || {}),
+                    completionPolicy !== undefined, JSON.stringify(completionPolicy ?? {}),
                     courseId, context.tenantId
                 ]
             );
@@ -381,8 +446,8 @@ export async function DELETE(req: NextRequest) {
         }
 
         // Check if course exists in tenant
-        const courses = await query<{ course_id: string; title: string; code: string }>(
-            'SELECT course_id, title, code FROM academics.courses WHERE course_id = $1 AND tenant_id = $2',
+        const courses = await query<{ course_id: string; title: string; code: string; branch_id: string | null }>(
+            'SELECT course_id, title, code, branch_id FROM academics.courses WHERE course_id = $1 AND tenant_id = $2',
             [courseId, context.tenantId]
         );
         if (courses.length === 0) {
@@ -434,6 +499,11 @@ export async function DELETE(req: NextRequest) {
                 JSON.stringify({ courseId, title: courses[0].title, code: courses[0].code })
             ]
         );
+        await emitNotification({
+            tenantId: context.tenantId, branchId: courses[0].branch_id, module: 'courses', eventType: 'course.deleted',
+            title: 'Program deleted', message: `"${courses[0].title}" (${courses[0].code}) has been deleted.`,
+            priority: 'normal', entityType: 'course', link: '/dashboard/courses', createdBy: context.actorId,
+        });
 
         return ok(context, { success: true, courseId, deletedTitle: courses[0].title }, 200);
     } catch (err) {

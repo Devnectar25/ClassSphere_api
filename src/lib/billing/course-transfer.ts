@@ -117,6 +117,16 @@ export async function executeCourseTransfer(tx: Queryable, params: ExecuteTransf
          RETURNING enrollment_id`,
         [tenantId, studentId, params.toBatchId, params.transferDate.toISOString()]);
     const to = await getEnrollment(tx, tenantId, created.enrollment_id);
+    // Moving to a batch of another branch moves the student to that branch, unless they still study in their old branch
+    // (QA NEW-02: the old branch's manager kept seeing the student, their fees and guardian)
+    await tx.query(
+        `UPDATE academics.students s SET branch_id = b.branch_id, updated_at = clock_timestamp()
+         FROM academics.batches b
+         WHERE s.tenant_id = $1 AND s.student_id = $2 AND b.batch_id = $3 AND b.branch_id IS NOT NULL
+           AND s.branch_id IS DISTINCT FROM b.branch_id
+           AND NOT EXISTS (SELECT 1 FROM academics.enrollments e JOIN academics.batches ob ON ob.batch_id = e.batch_id
+                           WHERE e.student_id = s.student_id AND e.status = ANY($4) AND ob.branch_id = s.branch_id)`,
+        [tenantId, studentId, params.toBatchId, ACTIVE_ENROLLMENT]);
 
     // Nothing was ever paid or credited (not reviewable): there is no credit to review
     const [transfer] = await tx.query<{ transfer_id: string; created_at: string }>(

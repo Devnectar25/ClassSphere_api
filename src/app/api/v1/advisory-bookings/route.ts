@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import { query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
+import { requireStudentInScope, studentIdsInScope, studentIdsVisible } from '@/lib/api/scope';
 import { emitNotification } from '@/lib/notifications/service';
 
 interface AdvisoryBooking {
@@ -23,7 +23,7 @@ export async function GET(req: NextRequest) {
     if (context instanceof Response) return context;
 
     try {
-        const scopedStudents = await studentIdsInScope(context);
+        const scopedStudents = await studentIdsVisible(context); // Branch Managers: their branch only (QA BUG-P-03)
         const isInstructor = context.actorRole === 'Instructor';
         if (scopedStudents && scopedStudents.size === 0 && !isInstructor) return ok(context, []);
 
@@ -102,14 +102,18 @@ export async function PATCH(req: NextRequest) {
             requested_by_actor_id: string;
             student_name: string;
             slot_at: string;
+            slot_label: string;
             topic: string;
             status: string;
         }>(
             `SELECT ab.booking_id, ab.student_id, ab.mentor_user_id, ab.requested_by_actor_id,
                     concat_ws(' ', s.first_name, s.last_name) AS student_name,
-                    ab.slot_at::text AS slot_at, ab.topic, ab.status
+                    ab.slot_at::text AS slot_at, ab.topic, ab.status,
+                    -- How families read the time: the academy's clock, not the database server's (QA F7-10)
+                    to_char(ab.slot_at AT TIME ZONE COALESCE(NULLIF(o.timezone, ''), 'Asia/Kolkata'), 'DD Mon YYYY, HH24:MI') AS slot_label
              FROM engagement.advisory_bookings ab
              JOIN academics.students s ON s.student_id = ab.student_id AND s.tenant_id = ab.tenant_id
+             JOIN tenant.organizations o ON o.tenant_id = ab.tenant_id
              WHERE ab.tenant_id = $1 AND ab.booking_id = $2`,
             [context.tenantId, bookingId]
         );
@@ -145,8 +149,8 @@ export async function PATCH(req: NextRequest) {
             eventType: isConfirmed ? 'advisory.confirmed' : 'advisory.cancelled',
             title: isConfirmed ? 'Advisory meeting confirmed' : 'Advisory request cancelled',
             message: isConfirmed
-                ? `The advisory meeting for ${booking.student_name} on ${booking.slot_at} has been confirmed.`
-                : `The advisory request for ${booking.student_name} on ${booking.slot_at} was cancelled by the coach.`,
+                ? `The advisory meeting for ${booking.student_name} on ${booking.slot_label} has been confirmed.`
+                : `The advisory request for ${booking.student_name} on ${booking.slot_label} was cancelled by the academy.`,
             priority: 'normal',
             entityType: 'advisory_booking',
             entityId: booking.booking_id,

@@ -3,8 +3,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import { hashPassword, signResetChallenge } from '@/lib/auth';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 import { findUser } from '@/lib/api/session';
+import { clientIp, hit, tooMany } from '@/lib/api/rate-limit';
+import { isEmailConfigured, sendMail } from '@/lib/mailer';
 
 const OTP_TTL_SECONDS = 5 * 60;
+const WINDOW_MS = 15 * 60 * 1000;
+/** Shows the code on the page instead of emailing it: local development only, never in production. */
+const DEMO_OTP = process.env.AUTH_DEMO_OTP === 'true' && process.env.NODE_ENV !== 'production';
 // A placeholder hash so unknown accounts get a challenge that looks exactly like a real one
 const UNKNOWN_ACCOUNT_HASH = hashPassword(randomUUID());
 
@@ -34,6 +39,9 @@ export async function POST(req: NextRequest) {
             return fail(400, 'Validation Error', 'Enter a valid 10-digit mobile number or email address.');
         }
 
+        const wait = Math.max(hit(`forgot:id:${identifier}`, 3, WINDOW_MS), hit(`forgot:ip:${clientIp(req)}`, 20, WINDOW_MS));
+        if (wait) return tooMany(wait, correlationId, req.nextUrl.pathname);
+
         const otp = String(randomInt(100000, 1000000));
         const user = await findUser(identifier, null);
         const deliverable = Boolean(user && user.isActive && !user.isSuspended);
@@ -42,14 +50,26 @@ export async function POST(req: NextRequest) {
             ? signResetChallenge(user.userId, otp, OTP_TTL_SECONDS, user.passwordHash)
             : signResetChallenge(randomUUID(), String(randomInt(100000, 1000000)), OTP_TTL_SECONDS, UNKNOWN_ACCOUNT_HASH);
 
+        // The code goes only to the account's own email address. It is never part of this response: whoever can read
+        // the response could otherwise reset any account (QA F7-01).
+        if (deliverable && user?.email && isEmailConfigured() && !DEMO_OTP) {
+            await sendMail({
+                to: user.email,
+                subject: 'Your ClassSphere password reset code',
+                text: [`Your password reset code is ${otp}.`, '', `It expires in ${OTP_TTL_SECONDS / 60} minutes.`,
+                    'If you did not ask to reset your password, ignore this email: your password stays the same.'].join('\n'),
+            }).catch(err => console.error(`[${correlationId}] reset email failed`, err));
+        }
+
         return NextResponse.json({
             success: true,
             data: {
                 resetToken,
                 expiresInSeconds: OTP_TTL_SECONDS,
                 maskedTarget: identifier,
-                message: 'Enter the 6-digit OTP shown on this page.',
-                ...(deliverable ? { demoOtp: otp } : {}),
+                // The same words whether or not the account exists, has an email, or the email could be sent
+                message: 'If an account with an email address matches, a 6-digit code has been sent to that email. Accounts with only a mobile number: ask your academy administrator to reset your password.',
+                ...(deliverable && DEMO_OTP ? { demoOtp: otp } : {}),
             },
             correlationId,
         });
