@@ -92,11 +92,17 @@ test('only an explicit reset, or a chosen password, replaces it', async () => {
     assert.ok(verifyPassword('Chosen@2468', await hashOf(p.email)));
 });
 
-test('a sign-in used elsewhere is never reset', async () => {
+test('a sign-in used elsewhere is never reset: the parent gets an account of their own (045_account_contexts)', async () => {
+    // The owner's email used for a parent: a separate parent account with its own password, the owner's left as it was
     const p = await parent('admin@example.com');
     const r = await invite(p.id, { reset: true });
-    assert.deepEqual([r.password, r.existingAccount], [null, true]);
-    assert.equal(await hashOf('admin@example.com'), 'x');
+    assert.equal(r.existingAccount, false);
+    assert.ok(r.password, 'the new parent account has a password to share');
+    const [owner] = await query<{ password_hash: string }>(`SELECT password_hash FROM identity_app.users WHERE lower(email) = 'admin@example.com' AND account_tenant_id IS NULL`);
+    assert.equal(owner.password_hash, 'x');
+    const [own] = await query<{ password_hash: string; account_portal: string }>(`SELECT password_hash, account_portal FROM identity_app.users WHERE lower(email) = 'admin@example.com' AND account_tenant_id IS NOT NULL`);
+    assert.equal(own.account_portal, 'parent');
+    assert.ok(verifyPassword(r.password!, own.password_hash));
 });
 
 test('adding a guardian with a login keeps the password of an existing parent account', async () => {

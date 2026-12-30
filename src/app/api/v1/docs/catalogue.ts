@@ -27,6 +27,7 @@ export const CATALOGUE: ReadonlyArray<readonly [string, string, string, string]>
     ['GET', '/staff', 'staff.read', 'List staff and assignments'],
     ['POST', '/staff', 'staff.write', 'Create staff user (returns temporary password)'],
     ['PUT', '/staff', 'staff.write', 'Activate/deactivate, reset_password, assign'],
+    ['POST', '/staff/send-credentials', 'staff.write', 'Email a staff member their sign-in details (needs SMTP)'],
     ['GET', '/students', 'students.read', 'List, ?studentId= profile, ?action=next-id'],
     ['POST', '/students', 'students.write', 'Create student, add-course, transfer-course'],
     ['PUT', '/students', 'students.write', 'Update student'],

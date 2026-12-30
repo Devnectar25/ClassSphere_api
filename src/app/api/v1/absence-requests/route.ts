@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { refuseHiddenPage } from '@/lib/api/hidden-pages';
 import { query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
@@ -10,6 +11,9 @@ const RESPONDING_ROLES = ['Instructor', 'Staff', 'BranchManager', 'TenantAdmin',
 export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
+    // Absence requests are half of the Parent Requests page, which Finance does not use (QA-A-16 retest)
+    const hidden = refuseHiddenPage(context, req, 'advisory');
+    if (hidden) return hidden;
     try {
         // Staff and Instructors: their batches; Branch Managers: their branch; admins: everyone (QA BUG-P-02/P-03)
         const scopedStudents = await studentIdsVisible(context);

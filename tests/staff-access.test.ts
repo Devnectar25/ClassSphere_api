@@ -316,3 +316,57 @@ test('notices: edit uses the same checks as create; edit and delete are audited'
     assert.ok(audit.some(a => a.action === 'notice.updated') && audit.some(a => a.action === 'notice.deleted'));
 });
 
+
+test('staff sign-in email can be changed by an administrator (not your own, not taken, not shared with another academy)', async () => {
+    const adminUser = { id: admin, role: 'TenantAdmin' };
+    const coach = await user('Instructor', north);
+    const other = await user('Instructor', north);
+    const change = (target: { membershipId: string }, email: string, by: { id: string; role: string; branch?: string | null } = adminUser) =>
+        call('staff', 'PUT', by, { body: { action: 'update_email', membershipId: target.membershipId, email } });
+
+    const res = await must(change(coach, 'Real.Coach@Example.com'));
+    assert.deepEqual([res.email, res.changed], ['real.coach@example.com', true]);
+    const [saved] = await query<{ email: string }>(`SELECT email FROM identity_app.users WHERE user_id = $1`, [coach.id]);
+    assert.equal(saved.email, 'real.coach@example.com');
+    const [audit] = await query<{ n: number }>(`SELECT count(*)::int AS n FROM audit.compliance_logs WHERE action = 'staff.email_changed' AND entity_id::text = $1`, [coach.membershipId]);
+    assert.equal(audit.n, 1, 'the change is in the activity log');
+
+    assert.equal((await change(other, 'real.coach@example.com')).status, 409, 'email already used');
+    assert.equal((await change(coach, 'not-an-email')).status, 400, 'invalid email');
+    assert.equal((await change({ membershipId: (await query<{ membership_id: string }>(`SELECT membership_id FROM tenant.memberships WHERE user_id = $1`, [admin]))[0].membership_id }, 'me@example.com')).status, 409, 'not your own');
+    assert.equal((await change(coach, 'x@example.com', { id: coach.id, role: 'Instructor', branch: north })).status, 403, 'coaches cannot change emails');
+
+    // An account that also opens another academy cannot be changed from this one
+    const t2 = await callFn<{ tenantId: string }>('tenant.fn_tenant_create', 'Second Academy', 'second-acad', 'Tuition', 'INR', 'Asia/Kolkata', 'Enterprise', null, null, null, randomUUID());
+    await query(`INSERT INTO tenant.memberships (tenant_id, user_id, role) VALUES ($1, $2, 'Instructor')`, [t2.tenantId, other.id]);
+    assert.equal((await change(other, 'other.new@example.com')).status, 409, 'shared with another academy');
+});
+
+test('reset password: the administrator can type the new password; strength rules; branch managers only for their branch and never an administrator', async () => {
+    const adminUser = { id: admin, role: 'TenantAdmin' };
+    const coach = await user('Instructor', north);
+    const southCoach = await user('Instructor', south);
+    const manager = await user('BranchManager', north);
+    const [adminMember] = await query<{ membership_id: string }>(`SELECT membership_id FROM tenant.memberships WHERE user_id = $1`, [admin]);
+    const reset = (target: string, by: { id: string; role: string; branch?: string | null }, password?: string) =>
+        call('staff', 'PUT', by, { body: { action: 'reset_password', membershipId: target, ...(password !== undefined ? { password } : {}) } });
+
+    const typed = await must(reset(coach.membershipId, adminUser, 'Coach@2027x'));
+    assert.equal(typed.temporaryPassword, 'Coach@2027x');
+    const [row] = await query<{ password_hash: string }>(`SELECT password_hash FROM identity_app.users WHERE user_id = $1`, [coach.id]);
+    const { verifyPassword } = await import('@/lib/auth');
+    assert.equal(verifyPassword('Coach@2027x', row.password_hash), true, 'the typed password is the new password');
+    assert.match((await must(reset(coach.membershipId, adminUser))).temporaryPassword, /^Instructor@/, 'generated when none is typed');
+
+    for (const weak of ['short1!', 'alllowercase1!', 'NoNumber!!', 'NoSpecial123', ' Coach@2027x']) {
+        assert.equal((await reset(coach.membershipId, adminUser, weak)).status, 400, `weak password refused: ${weak}`);
+    }
+    const byManager = { id: manager.id, role: 'BranchManager', branch: north };
+    // Branch managers do not manage staff sign-ins (no staff.write); the branch and administrator checks back this up
+    for (const target of [coach.membershipId, southCoach.membershipId, adminMember.membership_id]) {
+        assert.equal((await reset(target, byManager, 'Takeover@2027')).status, 403, 'branch managers cannot reset passwords');
+    }
+    const logs = await query<{ details: Json }>(`SELECT details FROM audit.compliance_logs WHERE action = 'staff.password_reset' AND entity_id::text = $1 ORDER BY created_at`, [coach.membershipId]);
+    assert.deepEqual(logs.map(l => l.details.chosenByAdmin), [true, false]);
+    assert.ok(logs.every(l => !JSON.stringify(l.details).includes('2027')), 'the password is never logged');
+});

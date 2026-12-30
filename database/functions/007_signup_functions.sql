@@ -35,9 +35,8 @@ DECLARE
     v_tenant_id UUID;
     v_result JSONB;
 BEGIN
-    IF v_email IS NOT NULL AND EXISTS (SELECT 1 FROM identity_app.users WHERE lower(email) = v_email) THEN
-        RAISE EXCEPTION 'An account with this email already exists. Sign in instead.' USING ERRCODE = '23505';
-    END IF;
+    -- The email is not checked: a new academy is a new account context, so its owner gets a sign-in of their own even
+    -- when the email already signs in to another academy (045_account_contexts). Mobile numbers stay unique.
     IF v_phone IS NOT NULL AND EXISTS (
         SELECT 1 FROM identity_app.users
         WHERE phone IS NOT NULL
@@ -67,9 +66,9 @@ BEGIN
         -- No email: create the workspace without an admin, then the mobile-only owner and their membership
         v_result := tenant.fn_tenant_create(trim(p_name), v_slug, p_academy_type, NULL, NULL, p_plan_tier,
                                             NULL, NULL, NULL, NULL);
-        INSERT INTO identity_app.users (email, password_hash, full_name, phone, phone_verified_at)
+        INSERT INTO identity_app.users (email, password_hash, full_name, phone, phone_verified_at, account_tenant_id, account_portal)
         VALUES (NULL, p_admin_password_hash, trim(p_admin_name), v_phone,
-                CASE WHEN v_phone IS NOT NULL THEN clock_timestamp() ELSE NULL END)
+                CASE WHEN v_phone IS NOT NULL THEN clock_timestamp() ELSE NULL END, (v_result->>'tenantId')::UUID, 'staff')
         RETURNING user_id INTO v_admin_id;
         INSERT INTO tenant.memberships (tenant_id, user_id, branch_id, role, title, permissions)
         VALUES ((v_result->>'tenantId')::UUID, v_admin_id, NULL, 'TenantAdmin', 'Academy Administrator', ARRAY['*']);
@@ -158,8 +157,9 @@ BEGIN
         RAISE EXCEPTION 'Selected academy was not found or is inactive.' USING ERRCODE = '22023';
     END IF;
 
-    IF v_email IS NOT NULL AND EXISTS (SELECT 1 FROM identity_app.users WHERE lower(email) = v_email) THEN
-        RAISE EXCEPTION 'An account with this email already exists. Sign in instead.' USING ERRCODE = '23505';
+    -- One parent sign-in per email in this academy; a sign-in of another academy or of this academy's staff is separate
+    IF v_email IS NOT NULL AND identity_app.fn_context_account(p_tenant_id, 'parent', v_email) IS NOT NULL THEN
+        RAISE EXCEPTION 'An account with this email already exists at this academy. Sign in instead.' USING ERRCODE = '23505';
     END IF;
 
     IF v_phone IS NOT NULL AND EXISTS (
@@ -170,14 +170,16 @@ BEGIN
         RAISE EXCEPTION 'An account with this mobile number already exists. Sign in instead.' USING ERRCODE = '23505';
     END IF;
 
-    INSERT INTO identity_app.users (email, password_hash, full_name, phone, email_verified_at, phone_verified_at)
+    INSERT INTO identity_app.users (email, password_hash, full_name, phone, email_verified_at, phone_verified_at, account_tenant_id, account_portal)
     VALUES (
         v_email,
         p_password_hash,
         v_full_name,
         v_phone,
         CASE WHEN v_email IS NOT NULL THEN clock_timestamp() ELSE NULL END,
-        CASE WHEN v_phone IS NOT NULL THEN clock_timestamp() ELSE NULL END
+        CASE WHEN v_phone IS NOT NULL THEN clock_timestamp() ELSE NULL END,
+        p_tenant_id,
+        'parent'
     )
     RETURNING user_id INTO v_user_id;
 

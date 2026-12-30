@@ -92,3 +92,13 @@ test('portal forms: practice text limits, reason length, meeting time in the aca
     const [row] = await query<{ utc: string }>(`SELECT to_char(slot_at AT TIME ZONE 'UTC', 'HH24:MI') AS utc FROM engagement.advisory_bookings ORDER BY created_at DESC LIMIT 1`).catch(() => [{ utc: 'table?' }]);
     assert.equal(row.utc, '05:00');
 });
+
+test('sign-in limit per address counts failed attempts only (QA NEW-C4)', async () => {
+    const { hit, release } = await import('@/lib/api/rate-limit');
+    const key = `login:ip:test-${Date.now()}`;
+    // 100 successful sign-ins from one school address: each is given back, nobody is locked out
+    for (let i = 0; i < 100; i++) { assert.equal(hit(key, 60, 60_000), 0); release(key); }
+    // 60 failures are allowed, the 61st waits
+    for (let i = 0; i < 60; i++) assert.equal(hit(key, 60, 60_000), 0);
+    assert.ok(hit(key, 60, 60_000) > 0);
+});

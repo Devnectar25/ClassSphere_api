@@ -9,7 +9,7 @@ import { syncBranchManager } from '@/app/api/v1/branches/route';
 import * as v from '@/lib/api/validate';
 import { readSalary, setSalary, type SalaryInput } from '@/lib/finance/payroll';
 import { can } from '@/lib/auth';
-import { assignBatchesToInstructor, compatibleBatches } from '@/lib/academics/instructor-assignment';
+import { assignBatchesToInstructor, compatibleBatches, instructorWord } from '@/lib/academics/instructor-assignment';
 import { emitNotification } from '@/lib/notifications/service';
 
 /** Roles an academy admin can give a user (same list as tenant.fn_staff_create). */
@@ -162,8 +162,8 @@ function staffPhotoOf(value: unknown): string | null {
     return photo;
 }
 
-/** Creates a role-based academy user with a sign-in. */
-const staffRoleLabel = (role: string) => role === 'Instructor' ? 'Coach' : role === 'TenantAdmin' ? 'Academy Admin' : role.replace(/([a-z])([A-Z])/g, '$1 $2');
+/** Creates a role-based academy user with a sign-in. Instructors are named as the academy names them (QA-A-18). */
+const staffRoleLabel = (role: string, word = 'Instructor') => role === 'Instructor' ? word : role === 'TenantAdmin' ? 'Academy Admin' : role.replace(/([a-z])([A-Z])/g, '$1 $2');
 
 export async function POST(req: NextRequest) {
     const context = await authorize(req, 'staff.write');
@@ -178,6 +178,10 @@ export async function POST(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', `Role must be one of: ${STAFF_ROLES.join(', ')}.`);
         }
         const fullName = v.requiredText(body.fullName, 'Full name', { min: 2, max: 150 });
+        // A person's name, as for learners and guardians: no digits or symbols (QA-A-15)
+        if (!/^[\p{L}\p{M}\s'.-]+$/u.test(fullName) || !/\p{L}/u.test(fullName)) {
+            v.invalid('Full name must contain only letters (spaces, apostrophes, hyphens and dots are allowed).');
+        }
         const email = v.email(body.email) as string;
         const phone = v.phone(body.phone, 'Phone number', { optional: true });
         const branchId = v.uuid(body.branchId, 'Branch', { optional: true });
@@ -202,22 +206,21 @@ export async function POST(req: NextRequest) {
             }
             salary = await readSalary(context.tenantId, body.salary);
         }
-        // Sign-ins are global: never take over (or reset the password of) an account that already exists
-        const [existing] = await query(`SELECT 1 FROM identity_app.users WHERE lower(email) = $1 LIMIT 1`, [email]);
-        if (existing) {
-            return problem(context, req, 409, 'Conflict', 'A user with this email already has a ClassSphere sign-in. Use a different email address.');
+        // One staff sign-in per email in this academy (045_account_contexts). The same email signing in to another academy,
+        // or to this academy's parent portal, is a separate account: the new staff member gets their own, with this password,
+        // and that other account is never taken over or changed.
+        const [existing] = await query<{ user_id: string | null }>(`SELECT identity_app.fn_context_account($1, 'staff', $2) AS user_id`, [context.tenantId, email]);
+        if (existing?.user_id) {
+            return problem(context, req, 409, 'Conflict', 'This email already belongs to a staff member of this academy. Use Reset password to send them new sign-in details.');
         }
         const assignments = (role === 'Staff' || role === 'Instructor') ? readAssignments(body.assignments) : null;
         if (assignments && (assignments.courseIds.length > 0 || assignments.batchIds.length > 0)) {
             await checkAssignments(context.tenantId, branchId || null, assignments);
         }
         const passwordHash = hashPassword(effectivePassword);
+        // Always a new account of this academy, saved with this password (the function never reuses another sign-in)
         const result = await callFn<{ membershipId: string; userId?: string }>('tenant.fn_staff_create',
             context.tenantId, fullName, email, phone || null, passwordHash, role, branchId || null, title || null, context.actorId);
-        // Ensure the displayed temporary password is always applied even if the email already existed in identity_app.users
-        if (result?.userId) {
-            await query(`UPDATE identity_app.users SET password_hash = $1, is_active = true WHERE user_id = $2`, [passwordHash, result.userId]);
-        }
         if (assignments && (assignments.courseIds.length > 0 || assignments.batchIds.length > 0)) {
             await saveAssignments(context.tenantId, context.actorId, result.membershipId, branchId || null, assignments, true);
         }
@@ -238,7 +241,7 @@ export async function POST(req: NextRequest) {
 
         await emitNotification({
             tenantId: context.tenantId, branchId: branchId || null, module: 'staff', eventType: 'staff.added',
-            title: 'Staff member added', message: `${String(fullName).trim()} has been added as ${staffRoleLabel(role)}.`,
+            title: 'Staff member added', message: `${String(fullName).trim()} has been added as ${staffRoleLabel(role, await instructorWord(context.tenantId))}.`,
             entityType: 'membership', entityId: result.membershipId, link: `/dashboard/staff?focus=${result.membershipId}`, createdBy: context.actorId,
         });
         return ok(context, { ...result, temporaryPassword: effectivePassword, email, role, fullName, salaryAllocated: Boolean(salary) }, 201);
@@ -256,8 +259,8 @@ export async function PUT(req: NextRequest) {
         const { membershipId, isActive } = body;
         if (body.action === 'reset_password') {
             if (!membershipId) return problem(context, req, 400, 'Validation Error', 'membershipId is required.');
-            const [member] = await query<{ user_id: string; role: string; email: string; full_name: string }>(
-                `SELECT m.user_id, m.role, u.email, u.full_name
+            const [member] = await query<{ user_id: string; role: string; email: string; full_name: string; branch_id: string | null }>(
+                `SELECT m.user_id, m.role, u.email, u.full_name, m.branch_id
                  FROM tenant.memberships m
                  JOIN identity_app.users u ON u.user_id = m.user_id
                  WHERE m.membership_id = $1 AND m.tenant_id = $2`,
@@ -266,10 +269,68 @@ export async function PUT(req: NextRequest) {
             if (!member?.user_id) return problem(context, req, 404, 'Not Found', 'Staff member not found.');
             // Parents' sign-ins are reset from Guardians (QA BUG-S-07)
             if (member.role === 'Guardian') return problem(context, req, 404, 'Not Found', 'Staff member not found.');
-            const temporaryPassword = generateRolePassword(member.role);
-            await query(`UPDATE identity_app.users SET password_hash = $1 WHERE user_id = $2`, [hashPassword(temporaryPassword), member.user_id]);
+            // Branch managers reset only their own branch's staff; only an academy administrator resets another administrator
+            if (context.restrictedBranchId && member.branch_id !== context.restrictedBranchId) return problem(context, req, 404, 'Not Found', 'Staff member not found.');
+            if (member.role === 'TenantAdmin' && context.actorRole !== 'TenantAdmin' && !context.isPlatformAdmin) {
+                return problem(context, req, 403, 'Forbidden', 'Only an academy administrator can reset another administrator\'s password.');
+            }
+            // The administrator may type the new password; otherwise one is generated
+            const chosen = typeof body.password === 'string' ? body.password : '';
+            if (chosen && chosen !== chosen.trim()) return problem(context, req, 400, 'Validation Error', 'The password cannot start or end with a space.');
+            if (chosen) {
+                const weak = v.passwordProblem(chosen);
+                if (weak) return problem(context, req, 400, 'Validation Error', weak);
+            }
+            const temporaryPassword = chosen || generateRolePassword(member.role);
+            await withTransaction(async tx => {
+                await tx.query(`UPDATE identity_app.users SET password_hash = $1 WHERE user_id = $2`, [hashPassword(temporaryPassword), member.user_id]);
+                // Who reset whose password, and how; never the password itself
+                await writeAudit(tx, { tenantId: context.tenantId, actorId: context.actorId, action: 'staff.password_reset', entityType: 'membership', entityId: String(membershipId), details: { chosenByAdmin: Boolean(chosen) } });
+            });
             await revokeUserSessions(member.user_id);
             return ok(context, { temporaryPassword, email: member.email, role: member.role, fullName: member.full_name });
+        }
+        // Change a staff member's sign-in email (e.g. a placeholder address to a real one, so Forgot password can reach them)
+        if (body.action === 'update_email') {
+            const targetId = v.uuid(body.membershipId, 'Staff member') as string;
+            const email = v.email(body.email, 'Email') as string;
+            const [member] = await query<{ user_id: string; role: string; branch_id: string | null; email: string; full_name: string; is_platform_admin: boolean }>(
+                `SELECT m.user_id, m.role, m.branch_id, u.email, u.full_name, u.is_platform_admin
+                 FROM tenant.memberships m JOIN identity_app.users u ON u.user_id = m.user_id
+                 WHERE m.membership_id = $1 AND m.tenant_id = $2`, [targetId, context.tenantId]);
+            // Parents' sign-ins are managed from Guardians; branch users only manage their own branch
+            if (!member || member.role === 'Guardian' || (context.restrictedBranchId && member.branch_id !== context.restrictedBranchId)) {
+                return problem(context, req, 404, 'Not Found', 'Staff member not found.');
+            }
+            if (member.user_id === context.actorId) return problem(context, req, 409, 'Conflict', 'You cannot change your own sign-in email here.');
+            if (member.is_platform_admin) return problem(context, req, 403, 'Forbidden', 'This sign-in is managed by ClassSphere support.');
+            if (member.email.toLowerCase() === email) return ok(context, { membershipId: targetId, email, changed: false });
+            // Sign-ins are global: an account that also opens another academy can only be changed by its owner
+            const [elsewhere] = await query(`SELECT 1 FROM tenant.memberships WHERE user_id = $1 AND tenant_id <> $2 LIMIT 1`, [member.user_id, context.tenantId]);
+            if (elsewhere) return problem(context, req, 409, 'Conflict', `${member.full_name} also signs in to another academy, so their sign-in email cannot be changed here.`);
+            // Unique within the account's own context (045_account_contexts): another staff sign-in of this academy, or the
+            // same kind of account (global, or of this academy and portal) with that email
+            const [taken] = await query(
+                `SELECT 1 FROM identity_app.users o, identity_app.users me
+                 WHERE me.user_id = $2 AND lower(o.email) = $1 AND o.user_id <> $2
+                   AND ((o.account_tenant_id IS NOT DISTINCT FROM me.account_tenant_id AND o.account_portal IS NOT DISTINCT FROM me.account_portal)
+                        OR o.user_id = identity_app.fn_context_account($3, 'staff', $1))
+                 LIMIT 1`, [email, member.user_id, context.tenantId]);
+            if (taken) return problem(context, req, 409, 'Conflict', 'Another staff sign-in of this academy already uses this email. Use a different email address.');
+            await withTransaction(async tx => {
+                await tx.query(`UPDATE identity_app.users SET email = $1 WHERE user_id = $2`, [email, member.user_id]);
+                await writeAudit(tx, {
+                    tenantId: context.tenantId, actorId: context.actorId, action: 'staff.email_changed', entityType: 'membership', entityId: targetId,
+                    details: { from: member.email, to: email },
+                });
+            });
+            invalidateUserAccess(member.user_id);
+            await emitNotification({
+                tenantId: context.tenantId, branchId: member.branch_id, module: 'staff', eventType: 'staff.updated',
+                title: 'Sign-in email changed', message: `${member.full_name}'s sign-in email has been changed.`,
+                entityType: 'membership', entityId: targetId, link: `/dashboard/staff?focus=${targetId}`, createdBy: context.actorId,
+            }).catch(() => undefined);
+            return ok(context, { membershipId: targetId, email, changed: true });
         }
         // Give an instructor exactly these open batches (assign, take over from another instructor, or remove)
         if (body.action === 'assign_batches') {
@@ -296,12 +357,13 @@ export async function PUT(req: NextRequest) {
                     `SELECT (SELECT full_name FROM identity_app.users WHERE user_id = $2) AS coach,
                             (SELECT string_agg(name, ', ' ORDER BY name) FROM academics.batches WHERE tenant_id = $1 AND batch_id = ANY($3::uuid[])) AS batches`,
                     [context.tenantId, member.user_id, result.assigned]);
+                const word = await instructorWord(context.tenantId); // (QA-A-18)
                 await emitNotification({
                     tenantId: context.tenantId, branchId: member.branch_id, module: 'staff', eventType: 'staff.batches_assigned',
-                    title: 'Coach assigned to batches',
+                    title: `${word} assigned to batches`,
                     message: result.assigned.length > 0
-                        ? `Coach ${names[0]?.coach ?? ''} has been assigned to ${names[0]?.batches ?? `${result.assigned.length} batch(es)`}.`
-                        : `Coach ${names[0]?.coach ?? ''} was removed from ${result.removed.length} batch${result.removed.length === 1 ? '' : 'es'}.`,
+                        ? `${word} ${names[0]?.coach ?? ''} has been assigned to ${names[0]?.batches ?? `${result.assigned.length} batch(es)`}.`
+                        : `${word} ${names[0]?.coach ?? ''} was removed from ${result.removed.length} batch${result.removed.length === 1 ? '' : 'es'}.`,
                     entityType: 'membership', entityId: membershipId, link: `/dashboard/staff?focus=${membershipId}`, createdBy: context.actorId,
                 });
             }

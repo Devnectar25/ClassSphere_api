@@ -17,6 +17,8 @@ const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
 export async function POST(req: NextRequest) {
     const context = await authorize(req, null);
     if (context instanceof Response) return context;
+    // Upload addresses are for academy staff; the parent portal uploads nothing (parent portal audit, 2026-12-29)
+    if (context.actorRole === 'Guardian') return createProblemDetailsResponse(403, 'Forbidden', 'File uploads are not available in the parent portal.', context.correlationId, req.nextUrl.pathname);
     try {
         const body = await req.json();
         const { filename, contentType, sizeBytes, bucket } = body;

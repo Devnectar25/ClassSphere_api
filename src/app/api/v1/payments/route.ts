@@ -9,6 +9,7 @@ import {
 } from '@/lib/billing/fee-installments';
 import { emitNotification, notifyGuardians } from '@/lib/notifications/service';
 import * as v from '@/lib/api/validate';
+import { academyToday } from '@/lib/billing/course-period';
 
 /** Methods offered by the Dues page and the Invoices page (PaymentMethodSelect); a missing method means Cash. */
 const PAYMENT_METHODS = new Set(['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Card', 'BankWire', 'Razorpay', 'Razorpay AutoPay']);
@@ -77,8 +78,9 @@ export async function POST(req: NextRequest) {
         const invoiceId = v.uuid(body.invoiceId, 'Invoice', { optional: true }) ?? undefined;
         const enrollmentId = v.uuid(body.enrollmentId, 'Enrollment', { optional: true });
 
-        const numAmount = Number(amount);
-        if (!numAmount || isNaN(numAmount) || numAmount <= 0) {
+        // A number, or a plain decimal string: '1e1', '0x10' or [5] are refused instead of read as 10, 16 or 5 (QA B-15)
+        const numAmount = amount === undefined || amount === null || amount === '' ? 0 : v.num(amount, 'Payment amount') as number;
+        if (!(numAmount > 0)) {
             return problem(context, req, 400, 'Validation Error', 'A positive payment amount is required.');
         }
         const paymentMethod = v.text(body.paymentMethod, 'Payment method', { max: 50, optional: true }) ?? 'Cash';
@@ -89,9 +91,9 @@ export async function POST(req: NextRequest) {
         const paymentReference = v.text(body.paymentReference, 'Payment reference', { max: 100, optional: true });
         const paymentDate = v.date(body.paymentDate, 'Payment date', { optional: true });
         if (paymentDate) {
-            const today = v.todayIn();
-            // One day of leeway, as in postCoursePayment, for a payer in a timezone ahead of the academy
-            if (daysBetween(today, paymentDate) > 1) return problem(context, req, 400, 'Validation Error', 'Payment date cannot be in the future.');
+            // The academy's today, as the date picker's maximum; tomorrow is refused (QA B-11: one day of leeway let it through)
+            const today = await academyToday({ query }, context.tenantId);
+            if (daysBetween(today, paymentDate) > 0) return problem(context, req, 400, 'Validation Error', 'Payment date cannot be in the future.');
             if (daysBetween(paymentDate, today) > 366) return problem(context, req, 400, 'Validation Error', 'Payment date cannot be more than a year ago.');
         }
 

@@ -232,3 +232,12 @@ test('expenses: a typed category ("Other") is saved; a typed standard name is st
     const filtered = await must(call('expenses', 'GET', users.finance, { search: '?category=Trophies%20%26%20Medals' }));
     assert.deepEqual(filtered.expenses.map((e: Json) => e.title), ['Winner trophies']);
 });
+
+test('QA B-12: a branch manager only sees the typed categories of their own branch', async () => {
+    await must(call('expenses', 'POST', users.admin, { body: { category: 'QA Main Secret Cat', title: 'Main only', amount: 10, expenseDate: today, branchId: main } }));
+    await must(call('expenses', 'POST', users.bm, { body: { category: 'QA North Cat', title: 'North only', amount: 10, expenseDate: today } }));
+    const north = (await must(call('expenses', 'GET', users.bm))).categories as string[];
+    assert.ok(north.includes('QA North Cat') && !north.includes('QA Main Secret Cat'));
+    const all = (await must(call('expenses', 'GET', users.admin))).categories as string[];
+    assert.ok(all.includes('QA North Cat') && all.includes('QA Main Secret Cat'), 'academy-wide users see every typed category');
+});

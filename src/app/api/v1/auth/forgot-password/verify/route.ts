@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { clientIp, hit, tooMany } from '@/lib/api/rate-limit';
 import { passwordVersion, verifyResetChallenge } from '@/lib/auth';
-import { findUser } from '@/lib/api/session';
+import { accountLabel, findUser, type AuthUser } from '@/lib/api/session';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 
 /**
@@ -39,14 +39,21 @@ export async function POST(req: NextRequest) {
             return fail(400, 'Invalid Reset Session', 'Reset session is invalid. Please send a new OTP.');
         }
 
-        const user = await findUser(null, challenge.userId);
-        if (!user || passwordVersion(user.passwordHash) !== challenge.pv) {
+        // The sign-ins this code still resets (each is spent once its own password changes)
+        const open: AuthUser[] = [];
+        for (const a of challenge.accounts) {
+            const user = await findUser(null, a.userId);
+            if (user && passwordVersion(user.passwordHash) === a.pv) open.push(user);
+        }
+        if (open.length === 0) {
             return fail(400, 'Invalid Reset Session', 'This code has already been used. Please request a new one.');
         }
 
         return NextResponse.json({
             success: true,
-            data: { verified: true },
+            // Several sign-ins of this email (one per academy and portal): the person picks which one to reset. Listed only
+            // to whoever proved they read the email, so it reveals nothing to anyone else.
+            data: { verified: true, ...(challenge.accounts.length > 1 ? { accounts: open.map(u => ({ accountId: u.userId, label: accountLabel(u) })) } : {}) },
             correlationId,
         });
     } catch (err) {

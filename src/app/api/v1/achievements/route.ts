@@ -1,3 +1,4 @@
+import { refuseHiddenPage } from '@/lib/api/hidden-pages';
 import { NextRequest } from 'next/server';
 import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
@@ -44,6 +45,8 @@ async function achievementFields(body: Record<string, unknown>, tenantId: string
 export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
+    const hidden = refuseHiddenPage(context, req, 'achievements');
+    if (hidden) return hidden;
     try {
         const achievements = await callFn<Array<{ achievementId: string; studentId: string; hasPhoto?: boolean }>>('engagement.fn_achievement_list', context.tenantId, context.branchId);
         const imageRows = await query<{ achievement_id: string; photo_file_key: string | null; banner_file_key: string | null }>(

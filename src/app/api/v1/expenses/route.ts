@@ -1,5 +1,7 @@
 import { NextRequest } from 'next/server';
-import { withTransaction } from '@/lib/db/db';
+import { query, withTransaction } from '@/lib/db/db';
+import { financeSchema } from '@/lib/finance/schema';
+import { emitNotification } from '@/lib/notifications/service';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import * as v from '@/lib/api/validate';
@@ -41,10 +43,28 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'expenses.write');
     if (context instanceof Response) return context;
     try {
-        const e = await readExpense(context, await req.json());
-        const expenseId = await withTransaction(tx => insertExpense(tx, context.tenantId, context.actorId, e));
+        const body = await req.json();
+        const e = await readExpense(context, body);
+        // The same expense twice (same branch, date, amount and description) is refused unless the user confirms it
+        if (body.allowDuplicate !== true) {
+            const [twin] = await query(
+                `SELECT 1 FROM billing.expenses WHERE tenant_id = $1 AND branch_id IS NOT DISTINCT FROM $2::uuid AND expense_date = $3::date
+                   AND amount = $4 AND lower(btrim(title)) = lower(btrim($5)) AND NOT is_void LIMIT 1`,
+                [context.tenantId, e.branchId, e.expenseDate, e.amount, e.title]);
+            if (twin) return problem(context, req, 409, 'Possible Duplicate', 'An expense with the same description, amount and date is already recorded. Save it again only if it is a separate expense.');
+        }
+        // An academy admin's expense counts at once; anyone else's waits for an admin or Finance to approve it
+        const approval = context.isPlatformAdmin || context.actorRole === 'TenantAdmin' ? 'approved' : 'pending';
+        const expenseId = await withTransaction(tx => insertExpense(tx, context.tenantId, context.actorId, e, 'manual', approval));
         await notifyExpense(context, expenseId, 'added');
-        return ok(context, { expenseId }, 201);
+        if (approval === 'pending' && (await financeSchema()).expenseApproval) {
+            await emitNotification({
+                tenantId: context.tenantId, branchId: e.branchId, module: 'expenses', eventType: 'expense.pending_approval', priority: 'high',
+                title: 'Expense awaiting approval', message: `${e.title}: ${e.amount.toFixed(2)} needs approval.`,
+                entityType: 'expense', entityId: expenseId, link: '/dashboard/finance?tab=approvals', createdBy: context.actorId, excludeActor: true,
+            });
+        }
+        return ok(context, { expenseId, approvalStatus: (await financeSchema()).expenseApproval ? approval : 'approved' }, 201);
     } catch (err) {
         return fail(err, context, req);
     }
@@ -59,11 +79,20 @@ export async function PUT(req: NextRequest) {
         if (current.source === 'payroll') return problem(context, req, 409, 'Conflict', 'Salary payments are changed in Staff Salaries (undo the payment there).');
         if (current.is_void) return problem(context, req, 409, 'Conflict', 'A voided expense cannot be changed.');
         const e = await readExpense(context, body);
+        const withApproval = (await financeSchema()).expenseApproval;
+        // An edit by anyone but an academy admin needs approval again, so an approved amount cannot be changed unseen
+        const approval = context.isPlatformAdmin || context.actorRole === 'TenantAdmin' ? 'approved' : 'pending';
         await withTransaction(async tx => {
             await tx.query(
                 `UPDATE billing.expenses SET branch_id = $2, category = $3, title = $4, amount = $5, expense_date = $6, payment_method = $7,
                         vendor = $8, reference = $9, notes = $10, updated_at = clock_timestamp() WHERE expense_id = $1`,
                 [current.expense_id, e.branchId, e.category, e.title, e.amount, e.expenseDate, e.paymentMethod, e.vendor, e.reference, e.notes]);
+            if (withApproval) {
+                await tx.query(
+                    `UPDATE billing.expenses SET attachment_url = $2, approval_status = $3::varchar, rejection_reason = NULL,
+                            approved_by = CASE WHEN $3::varchar = 'approved' THEN $4::uuid END, approved_at = CASE WHEN $3::varchar = 'approved' THEN clock_timestamp() END
+                     WHERE expense_id = $1`, [current.expense_id, e.attachmentUrl, approval, context.actorId]);
+            }
             await writeAudit(tx, { tenantId: context.tenantId, actorId: context.actorId, action: 'expense.updated', entityType: 'expense', entityId: current.expense_id, details: e });
         });
         await notifyExpense(context, current.expense_id, 'updated');

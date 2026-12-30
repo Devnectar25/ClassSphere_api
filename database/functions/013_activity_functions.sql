@@ -391,12 +391,29 @@ DECLARE
     v_id UUID := activities.uid(p, 'teamId');
     v_name TEXT := activities.txt(p, 'name');
     v_branch UUID := activities.uid(p, 'branchId');
+    -- Read by the program / batch check below (only events store them)
+    v_course UUID := activities.uid(p, 'courseId');
+    v_batch UUID := activities.uid(p, 'batchId');
     v_coach UUID := activities.uid(p, 'coachUserId');
 BEGIN
     PERFORM activities.ensure(v_name IS NOT NULL AND length(v_name) BETWEEN 2 AND 120, 'Team name must be 2–120 characters.');
     PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'discipline'), '')) <= 80, 'Sport must be at most 80 characters.');
     PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'ageGroup'), '')) <= 40, 'Age group must be at most 40 characters.');
     PERFORM activities.check_branch(p_tenant_id, v_branch);
+    IF v_course IS NOT NULL AND NOT EXISTS (SELECT 1 FROM academics.courses WHERE tenant_id = p_tenant_id AND course_id = v_course) THEN
+        RAISE EXCEPTION 'Program / course not found.' USING ERRCODE = 'P0002';
+    END IF;
+    IF v_batch IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM academics.batches WHERE tenant_id = p_tenant_id AND batch_id = v_batch) THEN
+            RAISE EXCEPTION 'Batch not found.' USING ERRCODE = 'P0002';
+        END IF;
+        IF v_course IS NOT NULL AND EXISTS (SELECT 1 FROM academics.batches WHERE batch_id = v_batch AND course_id <> v_course) THEN
+            RAISE EXCEPTION 'Selected batch does not belong to the selected program / course.' USING ERRCODE = '22023';
+        END IF;
+        IF v_branch IS NOT NULL AND EXISTS (SELECT 1 FROM academics.batches WHERE batch_id = v_batch AND branch_id IS NOT NULL AND branch_id <> v_branch) THEN
+            RAISE EXCEPTION 'Selected batch belongs to another branch.' USING ERRCODE = '22023';
+        END IF;
+    END IF;
     -- On update, fields left out of the payload keep their saved values (QA S-005)
     IF v_id IS NOT NULL THEN
         SELECT CASE WHEN p ? 'branchId' THEN v_branch ELSE t.branch_id END,
@@ -514,6 +531,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
     SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY (r.status = 'scheduled') DESC, r.event_date, r.title), '[]'::jsonb)
     FROM (
         SELECT e.event_id, e.kind, e.title, e.discipline, e.event_date, e.end_date, e.start_time, e.venue, e.branch_id,
+               e.course_id, c.title AS course_title, e.batch_id, b.name AS batch_name,
                e.team_id, COALESCE(t.name, e.team_name) AS team_name, e.opponent, e.home_away, e.capacity, e.entry_fee, e.registration_deadline,
                e.status, e.our_score, e.opponent_score, e.result, e.notes, e.winner, e.tournament_id, tt.title AS tournament_title,
                COALESCE((SELECT jsonb_agg(jsonb_build_object(
@@ -529,6 +547,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = activities, academics, pu
                          FROM activities.event_participants ep JOIN academics.students s ON s.student_id = ep.student_id
                          WHERE ep.event_id = e.event_id), '[]'::jsonb) AS participants
         FROM activities.events e
+        LEFT JOIN academics.courses c ON c.course_id = e.course_id
+        LEFT JOIN academics.batches b ON b.batch_id = e.batch_id
         LEFT JOIN activities.teams t ON t.team_id = e.team_id
         LEFT JOIN activities.events tt ON tt.event_id = e.tournament_id
         WHERE e.tenant_id = p_tenant_id AND (p_kind IS NULL OR e.kind = p_kind)
@@ -551,6 +571,8 @@ DECLARE
     v_opponent TEXT := activities.txt(p, 'opponent');
     v_home TEXT := activities.txt(p, 'homeAway');
     v_branch UUID := activities.uid(p, 'branchId');
+    v_course UUID := activities.uid(p, 'courseId');
+    v_batch UUID := activities.uid(p, 'batchId');
     v_tournament UUID := activities.uid(p, 'tournamentId');
     v_cup activities.events%ROWTYPE;
     v_old activities.events%ROWTYPE;
@@ -563,8 +585,10 @@ BEGIN
         END IF;
         PERFORM activities.ensure(v_old.status = 'scheduled', 'Only scheduled events can be edited.');
         v_kind := v_old.kind;
-        -- Left out of the payload: keep the saved branch and tournament
+        -- Left out of the payload: keep the saved branch, course, batch and tournament
         IF NOT p ? 'branchId' THEN v_branch := v_old.branch_id; END IF;
+        IF NOT p ? 'courseId' THEN v_course := v_old.course_id; END IF;
+        IF NOT p ? 'batchId' THEN v_batch := v_old.batch_id; END IF;
         IF NOT p ? 'tournamentId' THEN v_tournament := v_old.tournament_id; END IF;
     END IF;
     PERFORM activities.ensure(v_kind IN ('match', 'tournament', 'performance', 'recital', 'exhibition', 'grading'), 'Unknown event type.');
@@ -585,6 +609,20 @@ BEGIN
     PERFORM activities.ensure(v_home IS NULL OR v_home IN ('home', 'away', 'neutral'), 'Home/away must be home, away or neutral.');
     PERFORM activities.ensure(length(COALESCE(v_opponent, '')) <= 120, 'Opponent must be at most 120 characters.');
     PERFORM activities.check_branch(p_tenant_id, v_branch);
+    IF v_course IS NOT NULL AND NOT EXISTS (SELECT 1 FROM academics.courses WHERE tenant_id = p_tenant_id AND course_id = v_course) THEN
+        RAISE EXCEPTION 'Program / course not found.' USING ERRCODE = 'P0002';
+    END IF;
+    IF v_batch IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM academics.batches WHERE tenant_id = p_tenant_id AND batch_id = v_batch) THEN
+            RAISE EXCEPTION 'Batch not found.' USING ERRCODE = 'P0002';
+        END IF;
+        IF v_course IS NOT NULL AND EXISTS (SELECT 1 FROM academics.batches WHERE batch_id = v_batch AND course_id <> v_course) THEN
+            RAISE EXCEPTION 'Selected batch does not belong to the selected program / course.' USING ERRCODE = '22023';
+        END IF;
+        IF v_branch IS NOT NULL AND EXISTS (SELECT 1 FROM academics.batches WHERE batch_id = v_batch AND branch_id IS NOT NULL AND branch_id <> v_branch) THEN
+            RAISE EXCEPTION 'Selected batch belongs to another branch.' USING ERRCODE = '22023';
+        END IF;
+    END IF;
     IF v_kind <> 'match' AND EXISTS (SELECT 1 FROM activities.events WHERE tenant_id = p_tenant_id AND kind = v_kind AND lower(title) = lower(v_title) AND event_date = v_date
                AND branch_id IS NOT DISTINCT FROM v_branch AND status = 'scheduled' AND event_id IS DISTINCT FROM v_id) THEN
         RAISE EXCEPTION '"%" is already scheduled on %.', v_title, to_char(v_date, 'DD Mon YYYY') USING ERRCODE = '23505';
@@ -636,9 +674,9 @@ BEGIN
     END IF;
 
     IF v_id IS NULL THEN
-        INSERT INTO activities.events (tenant_id, branch_id, kind, title, discipline, event_date, end_date, start_time, venue, team_id,
+        INSERT INTO activities.events (tenant_id, branch_id, course_id, batch_id, kind, title, discipline, event_date, end_date, start_time, venue, team_id,
                                        opponent, home_away, capacity, entry_fee, registration_deadline, notes, created_by, tournament_id)
-        VALUES (p_tenant_id, v_branch, v_kind, v_title, activities.txt(p, 'discipline'), v_date, v_end, activities.tm(p, 'startTime'),
+        VALUES (p_tenant_id, v_branch, v_course, v_batch, v_kind, v_title, activities.txt(p, 'discipline'), v_date, v_end, activities.tm(p, 'startTime'),
                 activities.txt(p, 'venue'), v_team, v_opponent, v_home, v_capacity::int, v_fee, v_deadline, activities.txt(p, 'notes'), p_actor_id, v_tournament)
         RETURNING event_id INTO v_id;
         PERFORM activities.log(p_tenant_id, p_actor_id, 'event.created', 'event', v_id, jsonb_build_object('kind', v_kind, 'title', v_title));
@@ -648,7 +686,7 @@ BEGIN
         UPDATE activities.events SET title = v_title, discipline = activities.txt(p, 'discipline'), event_date = v_date, end_date = v_end,
                start_time = activities.tm(p, 'startTime'), venue = activities.txt(p, 'venue'), team_id = v_team, opponent = v_opponent,
                home_away = v_home, capacity = v_capacity::int, entry_fee = v_fee, registration_deadline = v_deadline,
-               notes = activities.txt(p, 'notes'), branch_id = v_branch, tournament_id = v_tournament, updated_at = clock_timestamp()
+               notes = activities.txt(p, 'notes'), branch_id = v_branch, course_id = v_course, batch_id = v_batch, tournament_id = v_tournament, updated_at = clock_timestamp()
         WHERE event_id = v_id;
         PERFORM activities.log(p_tenant_id, p_actor_id, 'event.updated', 'event', v_id, jsonb_build_object('title', v_title));
     END IF;
@@ -767,7 +805,12 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = activities, public AS $$
 BEGIN
     PERFORM activities.ensure(length(COALESCE(p_reason, '')) <= 500, 'The reason must be at most 500 characters.');
     UPDATE activities.events
-    SET status = 'cancelled', notes = COALESCE(NULLIF(btrim(p_reason), ''), notes), updated_at = clock_timestamp()
+    -- The reason is added after the event's own notes instead of replacing them (QA BUG-C11)
+    SET status = 'cancelled',
+        notes = CASE WHEN NULLIF(btrim(p_reason), '') IS NULL THEN notes
+                     WHEN NULLIF(btrim(notes), '') IS NULL THEN 'Cancelled: ' || btrim(p_reason)
+                     ELSE left(notes, 1480) || E'\n' || 'Cancelled: ' || btrim(p_reason) END,
+        updated_at = clock_timestamp()
     WHERE tenant_id = p_tenant_id AND event_id = p_event_id AND status = 'scheduled';
     IF NOT FOUND THEN
         IF EXISTS (SELECT 1 FROM activities.events WHERE tenant_id = p_tenant_id AND event_id = p_event_id) THEN
@@ -817,6 +860,9 @@ DECLARE
     v_open TIME := COALESCE(activities.tm(p, 'openTime'), '06:00');
     v_close TIME := COALESCE(activities.tm(p, 'closeTime'), '22:00');
     v_branch UUID := activities.uid(p, 'branchId');
+    -- Read by the program / batch check below (only events store them)
+    v_course UUID := activities.uid(p, 'courseId');
+    v_batch UUID := activities.uid(p, 'batchId');
     v_active BOOLEAN := COALESCE(activities.flag(p, 'isActive'), TRUE);
 BEGIN
     PERFORM activities.ensure(v_name IS NOT NULL AND length(v_name) BETWEEN 2 AND 120, 'Facility name must be 2–120 characters.');
@@ -825,6 +871,20 @@ BEGIN
     PERFORM activities.ensure(v_rate BETWEEN 0 AND 1000000, 'Hourly rate must be between 0 and 10,00,000.');
     PERFORM activities.ensure(v_close > v_open, 'Closing time must be after opening time.');
     PERFORM activities.check_branch(p_tenant_id, v_branch);
+    IF v_course IS NOT NULL AND NOT EXISTS (SELECT 1 FROM academics.courses WHERE tenant_id = p_tenant_id AND course_id = v_course) THEN
+        RAISE EXCEPTION 'Program / course not found.' USING ERRCODE = 'P0002';
+    END IF;
+    IF v_batch IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM academics.batches WHERE tenant_id = p_tenant_id AND batch_id = v_batch) THEN
+            RAISE EXCEPTION 'Batch not found.' USING ERRCODE = 'P0002';
+        END IF;
+        IF v_course IS NOT NULL AND EXISTS (SELECT 1 FROM academics.batches WHERE batch_id = v_batch AND course_id <> v_course) THEN
+            RAISE EXCEPTION 'Selected batch does not belong to the selected program / course.' USING ERRCODE = '22023';
+        END IF;
+        IF v_branch IS NOT NULL AND EXISTS (SELECT 1 FROM academics.batches WHERE batch_id = v_batch AND branch_id IS NOT NULL AND branch_id <> v_branch) THEN
+            RAISE EXCEPTION 'Selected batch belongs to another branch.' USING ERRCODE = '22023';
+        END IF;
+    END IF;
     IF EXISTS (SELECT 1 FROM activities.facilities WHERE tenant_id = p_tenant_id AND lower(name) = lower(v_name) AND facility_id IS DISTINCT FROM v_id
                AND activities.same_place(branch_id, CASE WHEN v_id IS NULL OR p ? 'branchId' THEN v_branch ELSE (SELECT branch_id FROM activities.facilities WHERE facility_id = v_id AND tenant_id = p_tenant_id) END)) THEN
         RAISE EXCEPTION 'A facility named "%" already exists.', v_name USING ERRCODE = '23505';
@@ -1001,7 +1061,13 @@ BEGIN
     END IF;
     PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'remarks'), '')) <= 500, 'Remarks must be at most 500 characters.');
     PERFORM activities.ensure(v_title IS NOT NULL AND length(v_title) BETWEEN 2 AND 160, 'Title must be 2–160 characters.');
-    PERFORM activities.ensure(v_on <= activities.today(p_tenant_id), 'Assessment date cannot be in the future.');
+    -- A grade exam can be booked ahead (board exams are registered weeks before) and stays Pending until it is taken (QA BUG-C03)
+    IF v_kind = 'grade-exam' AND v_on > activities.today(p_tenant_id) THEN
+        PERFORM activities.ensure(v_on <= activities.today(p_tenant_id) + 365, 'An exam can be booked at most one year ahead.');
+        PERFORM activities.ensure(v_result = 'pending', 'An upcoming exam stays Pending. Record the result once it has taken place.');
+    ELSE
+        PERFORM activities.ensure(v_on <= activities.today(p_tenant_id), 'Assessment date cannot be in the future.');
+    END IF;
     PERFORM activities.ensure(v_on >= activities.today(p_tenant_id) - 730, 'Assessment date cannot be more than 2 years ago.');
     PERFORM activities.ensure(v_result IN ('pending', 'pass', 'fail', 'reviewed'), 'Result must be pending, pass, fail or reviewed.');
     PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'currentLevel'), '')) <= 60 AND length(COALESCE(activities.txt(p, 'targetLevel'), '')) <= 60,
@@ -1104,6 +1170,9 @@ DECLARE
     v_cost NUMERIC := COALESCE(activities.money(p, 'unitCost', 'Unit cost'), 0);
     v_condition TEXT := COALESCE(activities.txt(p, 'condition'), 'good');
     v_branch UUID := activities.uid(p, 'branchId');
+    -- Read by the program / batch check below (only events store them)
+    v_course UUID := activities.uid(p, 'courseId');
+    v_batch UUID := activities.uid(p, 'batchId');
     v_issued INT;
 BEGIN
     IF v_id IS NOT NULL THEN
@@ -1122,6 +1191,20 @@ BEGIN
     PERFORM activities.ensure(v_condition IN ('new', 'good', 'fair', 'damaged'), 'Condition must be new, good, fair or damaged.');
     PERFORM activities.ensure(length(COALESCE(activities.txt(p, 'notes'), '')) <= 500, 'Notes must be at most 500 characters.');
     PERFORM activities.check_branch(p_tenant_id, v_branch);
+    IF v_course IS NOT NULL AND NOT EXISTS (SELECT 1 FROM academics.courses WHERE tenant_id = p_tenant_id AND course_id = v_course) THEN
+        RAISE EXCEPTION 'Program / course not found.' USING ERRCODE = 'P0002';
+    END IF;
+    IF v_batch IS NOT NULL THEN
+        IF NOT EXISTS (SELECT 1 FROM academics.batches WHERE tenant_id = p_tenant_id AND batch_id = v_batch) THEN
+            RAISE EXCEPTION 'Batch not found.' USING ERRCODE = 'P0002';
+        END IF;
+        IF v_course IS NOT NULL AND EXISTS (SELECT 1 FROM academics.batches WHERE batch_id = v_batch AND course_id <> v_course) THEN
+            RAISE EXCEPTION 'Selected batch does not belong to the selected program / course.' USING ERRCODE = '22023';
+        END IF;
+        IF v_branch IS NOT NULL AND EXISTS (SELECT 1 FROM academics.batches WHERE batch_id = v_batch AND branch_id IS NOT NULL AND branch_id <> v_branch) THEN
+            RAISE EXCEPTION 'Selected batch belongs to another branch.' USING ERRCODE = '22023';
+        END IF;
+    END IF;
     IF EXISTS (SELECT 1 FROM activities.inventory_items WHERE tenant_id = p_tenant_id AND kind = v_kind AND lower(name) = lower(v_name)
                AND activities.same_place(branch_id, v_branch) AND lower(COALESCE(size_spec, '')) = lower(COALESCE(v_size, '')) AND item_id IS DISTINCT FROM v_id) THEN
         RAISE EXCEPTION '"%"% is already in the inventory. Update its quantity instead.', v_name, COALESCE(' (' || v_size || ')', '') USING ERRCODE = '23505';

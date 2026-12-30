@@ -1,3 +1,4 @@
+import { requireModuleInAcademy } from '@/lib/activities/academy-type';
 import { NextRequest } from 'next/server';
 import { query, withTransaction } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
@@ -14,6 +15,7 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'expenses.read');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'tournaments');
         await requireTournamentSchema();
         const t = await loadTournament(context, req.nextUrl.searchParams.get('tournamentId'));
         const rows = await query(
@@ -30,11 +32,12 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'expenses.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'tournaments');
         await requireTournamentSchema();
         const body = await req.json();
         const t = await loadTournament(context, body?.tournamentId);
         // The expense is booked to the tournament's branch (branch users: their own branch)
-        const e = await readExpense(context, { ...body, branchId: context.restrictedBranchId ?? t.branchId ?? body.branchId ?? null, category: body.category || 'Events' });
+        const e = await readExpense(context, { ...body, branchId: context.restrictedBranchId ?? t.branchId ?? body.branchId ?? null, category: body.category || 'Tournament Expenses' });
         const expenseId = await withTransaction(async tx => {
             const id = await insertExpense(tx, context.tenantId, context.actorId, e);
             await tx.query(`UPDATE billing.expenses SET event_id = $2 WHERE expense_id = $1`, [id, t.tournamentId]);

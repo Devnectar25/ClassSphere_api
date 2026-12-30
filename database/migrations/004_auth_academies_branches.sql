@@ -21,4 +21,10 @@ SET branch_id = COALESCE(
     (SELECT br.branch_id FROM tenant.branches br WHERE br.tenant_id = s.tenant_id ORDER BY br.is_primary DESC, br.created_at LIMIT 1))
 WHERE s.branch_id IS NULL;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON identity_app.users (lower(email));
+-- Superseded by ux_users_email_context (045: one sign-in per email and academy context): not recreated once that exists
+DO $$
+BEGIN
+    IF to_regclass('identity_app.ux_users_email_context') IS NULL THEN
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON identity_app.users (lower(email));
+    END IF;
+END $$;

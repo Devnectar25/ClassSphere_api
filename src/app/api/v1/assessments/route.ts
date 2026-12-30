@@ -1,3 +1,4 @@
+import { refuseHiddenPage } from '@/lib/api/hidden-pages';
 import { NextRequest } from 'next/server';
 import { notifyGuardians } from '@/lib/notifications/service';
 import { notifyAssessment, readAssessment } from '@/lib/notifications/activity';
@@ -6,9 +7,20 @@ import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
 import { readObject, requireRecordInScope } from '@/lib/activities/scope';
+import { requireKindInAcademy, requireRecordKindInAcademy } from '@/lib/activities/academy-type';
 
 const KINDS = ['skill', 'belt-grading', 'grade-exam', 'practice', 'video', 'portfolio'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** What parents are told when a record of each kind is added (QA BUG-C10: every kind used to say "New skill report"). */
+const PARENT_NOTICE: Record<string, { title: string; message: string }> = {
+    skill: { title: 'New skill report', message: 'A new skill assessment for your child is available.' },
+    'belt-grading': { title: 'Belt grading recorded', message: 'A belt grading for your child has been recorded.' },
+    'grade-exam': { title: 'Grade exam recorded', message: 'A grade exam for your child has been recorded.' },
+    practice: { title: 'Practice review added', message: "Your child's instructor added a practice review." },
+    video: { title: 'Video review added', message: 'A video assignment review for your child is available.' },
+    portfolio: { title: 'Portfolio review added', message: "A review of your child's portfolio is available." },
+};
 
 /**
  * Assessments API — skill assessments, belt gradings, grade exams, practice logs, video reviews, portfolio.
@@ -20,11 +32,14 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
+    const hidden = refuseHiddenPage(context, req, 'assessments');
+    if (hidden) return hidden;
     try {
         const kind = req.nextUrl.searchParams.get('kind');
         const studentId = req.nextUrl.searchParams.get('studentId');
         if (kind && !KINDS.includes(kind)) return problem(context, req, 400, 'Validation Error', 'Unknown assessment type.');
         if (studentId && !UUID.test(studentId)) return problem(context, req, 400, 'Validation Error', 'studentId is not a valid id.');
+        await requireKindInAcademy(context, 'assessment', kind);
         const rows = await callFn<Array<{ studentId: string }>>('activities.fn_assessment_list', context.tenantId, context.branchId, kind || null, studentId || null);
         const students = await studentIdsInScope(context);
         const visible = students ? rows.filter(r => students.has(r.studentId)) : rows;
@@ -54,14 +69,17 @@ export async function POST(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const body = await readObject(req);
+        await requireKindInAcademy(context, 'assessment', body.kind);
         if (!body?.studentId) return problem(context, req, 400, 'Validation Error', 'Choose a student.');
         await requireStudentInScope(context, body.studentId);
         const result = await callFn<{ assessmentId: string }>('activities.fn_assessment_save', context.tenantId, context.actorId, { ...body, assessmentId: null });
         await notifyAssessment(context, result.assessmentId, 'completed');
+        const notice = PARENT_NOTICE[String(body.kind)] ?? PARENT_NOTICE.skill;
         await notifyGuardians({
-            tenantId: context.tenantId, studentIds: [String(body.studentId)], page: 'progress', module: 'tests',
-            eventType: 'assessment.added.parent', title: 'New skill report',
-            message: 'A new skill assessment for your child is available.', entityType: 'assessment', createdBy: context.actorId,
+            // Skill reports have their own portal page in a sports academy; every other kind is shown under Activities
+            tenantId: context.tenantId, studentIds: [String(body.studentId)], page: body.kind === 'skill' ? 'progress' : 'activities', module: 'tests',
+            eventType: 'assessment.added.parent', title: notice.title,
+            message: notice.message, entityType: 'assessment', createdBy: context.actorId,
         });
         return ok(context, result, 201);
     } catch (err) {
@@ -75,6 +93,7 @@ export async function PUT(req: NextRequest) {
     try {
         const body = await readObject(req);
         await requireRecordInScope(context, 'assessment', body?.assessmentId);
+        await requireRecordKindInAcademy(context, 'assessment', body.assessmentId);
         const before = await readAssessment(context.tenantId, body.assessmentId);
         const saved = await callFn('activities.fn_assessment_save', context.tenantId, context.actorId, body);
         const after = await readAssessment(context.tenantId, body.assessmentId);
@@ -93,6 +112,7 @@ export async function DELETE(req: NextRequest) {
     try {
         const id = req.nextUrl.searchParams.get('assessmentId');
         await requireRecordInScope(context, 'assessment', id);
+        await requireRecordKindInAcademy(context, 'assessment', id);
         const snapshot = await readAssessment(context.tenantId, id as string);
         const deleted = await callFn('activities.fn_assessment_delete', context.tenantId, context.actorId, id);
         await notifyAssessment(context, id as string, 'deleted', snapshot);

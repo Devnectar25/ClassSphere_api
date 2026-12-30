@@ -3,7 +3,7 @@ import { clientIp, hit, tooMany } from '@/lib/api/rate-limit';
 import { callFn } from '@/lib/db/db';
 import { hashPassword, passwordVersion, verifyPassword, verifyResetChallenge } from '@/lib/auth';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
-import { findUser } from '@/lib/api/session';
+import { accountLabel, findUser } from '@/lib/api/session';
 
 function passwordProblem(password: string): string | null {
     if (!password) return 'New password is required.';
@@ -59,9 +59,13 @@ export async function POST(req: NextRequest) {
             return fail(400, 'Validation Error', 'Confirm password does not match the new password.');
         }
 
-        const user = await findUser(null, challenge.userId);
+        // A code that covers several sign-ins of the email resets only the one picked (045_account_contexts)
+        const several = challenge.accounts.length > 1;
+        const picked = several ? challenge.accounts.find(a => a.userId === String(body.accountId ?? '')) : challenge.accounts[0];
+        if (!picked) return fail(400, 'Validation Error', 'Choose which sign-in to reset.');
+        const user = await findUser(null, picked.userId);
         // Same answer for a missing account as for a spent code, so the reset flow never reveals accounts
-        if (!user || !user.isActive || passwordVersion(user.passwordHash) !== challenge.pv) {
+        if (!user || !user.isActive || passwordVersion(user.passwordHash) !== picked.pv) {
             return fail(400, 'Invalid Reset Session', 'This code has already been used or is no longer valid. Please request a new one.');
         }
 
@@ -82,7 +86,11 @@ export async function POST(req: NextRequest) {
 
         return NextResponse.json({
             success: true,
-            data: { message: 'Your password has been reset successfully. You can now sign in with your new password.' },
+            data: {
+                message: several
+                    ? `The password of your ${accountLabel(user)} sign-in has been reset. Your other sign-ins keep their passwords.`
+                    : 'Your password has been reset successfully. You can now sign in with your new password.',
+            },
             correlationId,
         });
     } catch (err) {

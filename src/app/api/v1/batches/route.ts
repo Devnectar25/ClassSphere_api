@@ -7,15 +7,17 @@ import { billingError as ruleError, writeAudit } from '@/lib/billing/credit-ledg
 import { emitNotification } from '@/lib/notifications/service';
 import { batchLabels } from '@/lib/notifications/activity';
 import * as v from '@/lib/api/validate';
-import { assertInstructorFitsBatch, eligibleInstructors, setBatchInstructor } from '@/lib/academics/instructor-assignment';
+import { assertInstructorFitsBatch, assertInstructorFree, eligibleInstructors, instructorWord, setBatchInstructor } from '@/lib/academics/instructor-assignment';
 import { can } from '@/lib/auth';
+import { assertBatchStartsWithProgram } from '@/lib/academics/program-dates';
+import { academyToday } from '@/lib/billing/course-period';
 
 const MAX_CAPACITY = 1000;
 
 /** Weekly sessions as the stored functions expect them; times are checked here so bad input gets a clear 400. */
 function readSchedules(schedules: unknown[]) {
     const seen = new Map<string, number>();
-    return schedules.map((raw, i) => {
+    const read = schedules.map((raw, i) => {
         const item = (raw ?? {}) as Record<string, unknown>;
         const n = i + 1;
         const weekday = v.num(item.weekday, `Session ${n} day`, { min: 1, max: 7, integer: true }) as number;
@@ -29,6 +31,13 @@ function readSchedules(schedules: unknown[]) {
         const sessionType = v.text(item.sessionType, `Session ${n} type`, { max: 50, optional: true });
         return { ...item, weekday, startTime, endTime, sessionType };
     });
+    // Two sessions of one batch on the same day cannot overlap (QA-A-05)
+    read.forEach((a, i) => read.forEach((b, j) => {
+        if (j > i && a.weekday === b.weekday && a.startTime < b.endTime && b.startTime < a.endTime) {
+            v.invalid(`Sessions ${i + 1} and ${j + 1} overlap on the same day.`);
+        }
+    }));
+    return read;
 }
 
 /** A batch name is unique within its course and branch. */
@@ -123,6 +132,8 @@ export async function POST(req: NextRequest) {
             return problem(context, req, 403, 'Forbidden', 'Cannot create a batch for another branch.');
         }
         const [course] = await query<{ branch_id: string | null }>(`SELECT branch_id FROM academics.courses WHERE tenant_id = $1 AND course_id = $2`, [context.tenantId, courseId]);
+        // A batch cannot start before its program has started (owner request 2026-12-28)
+        await assertBatchStartsWithProgram(context.tenantId, courseId, cleanStart, await academyToday({ query }, context.tenantId));
         const effectiveBranchId = context.restrictedBranchId || branchId || course?.branch_id || context.branchId || null;
         if (effectiveBranchId) await checkBranch(context.tenantId, courseId, effectiveBranchId);
         // The instructor is optional: a batch without one is saved as "Unassigned" and can get one later
@@ -130,6 +141,10 @@ export async function POST(req: NextRequest) {
         if (instructorId) await assertInstructorFitsBatch({ query }, context.tenantId, instructorId, { name: cleanName, course_id: courseId, branch_id: effectiveBranchId });
         await checkDuplicateName(context.tenantId, courseId, effectiveBranchId, cleanName, null);
         await checkRoomClash(context.tenantId, effectiveBranchId, room, Array.isArray(schedules) ? readSchedules(schedules) : [], null);
+        if (instructorId) {
+            await assertInstructorFree({ query }, context.tenantId, instructorId, Array.isArray(schedules) ? readSchedules(schedules) : [], null,
+                { startDate: cleanStart || null, endDate: cleanEnd || null });
+        }
         const result = await callFn<{ batchId?: string }>('academics.fn_batch_create',
             context.tenantId,
             name.trim(),
@@ -157,7 +172,7 @@ export async function POST(req: NextRequest) {
             eventType: 'batch.created',
             title: 'New batch added',
             message: created?.programName
-                ? `A new batch "${name.trim()}" has been added to the program "${created.programName}".${created.coachName ? ` Coach: ${created.coachName}.` : ''}`
+                ? `A new batch "${name.trim()}" has been added to the program "${created.programName}".${created.coachName ? ` ${await instructorWord(context.tenantId)}: ${created.coachName}.` : ''}`
                 : `A new batch "${name.trim()}" has been added.`,
             priority: 'normal',
             entityType: 'batch',
@@ -199,6 +214,10 @@ export async function PUT(req: NextRequest) {
         const cleanStart = startDate === undefined ? current.start_date : v.date(startDate, 'Start date', { optional: true });
         const cleanEnd = endDate === undefined ? current.end_date : v.date(endDate, 'End date', { optional: true });
         if (cleanStart && cleanEnd && cleanEnd < cleanStart) v.invalid('End date cannot be before the start date.');
+        // Checked when the start date or the program changes, so older batches stay editable (owner request 2026-12-28)
+        if ((startDate !== undefined && cleanStart !== current.start_date) || courseId !== current.course_id) {
+            await assertBatchStartsWithProgram(context.tenantId, courseId, cleanStart, await academyToday({ query }, context.tenantId));
+        }
         v.text(room, 'Classroom', { max: 100, optional: true });
         const keptSchedules = Array.isArray(schedules) ? readSchedules(schedules) : await query(
             `SELECT weekday, to_char(start_time, 'HH24:MI') AS "startTime", to_char(end_time, 'HH24:MI') AS "endTime", session_type AS "sessionType"
@@ -213,8 +232,19 @@ export async function PUT(req: NextRequest) {
         // Instructor left out = keep; empty = remove; otherwise it must fit the (possibly new) branch and course
         const wantedInstructor = instructorUserId === undefined ? current.instructor_user_id : (instructorUserId ? String(instructorUserId) : null);
         if (wantedInstructor) await assertInstructorFitsBatch({ query }, context.tenantId, wantedInstructor, { name: cleanName, course_id: courseId, branch_id: newBranchId });
+        // Who taught a closed batch stays on record; checked before anything is saved (QA-A-20)
+        const newStatus = String(status || current.status || 'active');
+        if (wantedInstructor !== current.instructor_user_id && ['completed', 'cancelled'].some(s => s === current.status || s === newStatus)) {
+            return problem(context, req, 400, 'Validation Error', current.status === 'completed' || current.status === 'cancelled'
+                ? `"${cleanName}" is ${current.status}; its instructor can no longer be changed.`
+                : 'Change the instructor before closing the batch, then close it.');
+        }
         await checkDuplicateName(context.tenantId, courseId, newBranchId, cleanName, batchId);
         await checkRoomClash(context.tenantId, newBranchId, room === undefined ? null : room, keptSchedules as Array<{ weekday: number; startTime: string; endTime: string }>, batchId);
+        if (wantedInstructor && !['completed', 'cancelled', 'inactive'].includes(newStatus)) {
+            await assertInstructorFree({ query }, context.tenantId, wantedInstructor, keptSchedules as Array<{ weekday: number; startTime: string; endTime: string }>, batchId,
+                { startDate: cleanStart ?? null, endDate: cleanEnd ?? null });
+        }
 
         const result = await callFn('academics.fn_batch_update',
             context.tenantId,
@@ -281,14 +311,15 @@ export async function PATCH(req: NextRequest) {
         if (result.changed) {
             const labels = await batchLabels(context.tenantId, batchId);
             const where = `${result.batch.name}${labels?.programName ? ` (${labels.programName})` : ''}`;
+            const word = await instructorWord(context.tenantId); // the academy's own word, not always "Coach" (QA-A-18)
             await emitNotification({
                 tenantId: context.tenantId, branchId: result.batch.branch_id, courseId: result.batch.course_id, batchId,
                 instructorUserId: instructorId, module: 'batches',
                 eventType: instructorId ? 'batch.instructor_assigned' : 'batch.instructor_removed',
-                title: instructorId ? (result.previous ? 'Coach changed' : 'Coach assigned') : 'Coach removed',
+                title: instructorId ? (result.previous ? `${word} changed` : `${word} assigned`) : `${word} removed`,
                 message: instructorId
-                    ? `Coach ${labels?.coachName ?? 'a coach'} has been assigned to ${where}.`
-                    : `${where} has no coach now. Assign one from Batches.`,
+                    ? `${word} ${labels?.coachName ?? `a ${word.toLowerCase()}`} has been assigned to ${where}.`
+                    : `${where} has no ${word.toLowerCase()} now. Assign one from Batches.`,
                 priority: instructorId ? 'normal' : 'high', entityType: 'batch', entityId: batchId,
                 link: `/dashboard/batches?focus=${batchId}`, createdBy: context.actorId,
             });

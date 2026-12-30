@@ -1,3 +1,4 @@
+import { requireModuleInAcademy } from '@/lib/activities/academy-type';
 import { NextRequest } from 'next/server';
 import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
@@ -48,6 +49,7 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'teams');
         const body = await readObject(req);
         const payload = { ...body, teamId: null, branchId: branchForWrite(context, body?.branchId) };
         const team = await callFn<{ teamId: string }>('activities.fn_team_save', context.tenantId, context.actorId, payload);
@@ -62,6 +64,7 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'teams');
         const body = await readObject(req);
         await requireRecordInScope(context, 'team', body?.teamId);
         if (body.action === 'members') {
@@ -110,6 +113,7 @@ export async function DELETE(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'teams');
         const teamId = req.nextUrl.searchParams.get('teamId');
         await requireRecordInScope(context, 'team', teamId);
         const snapshot = await readTeam(context.tenantId, teamId as string);

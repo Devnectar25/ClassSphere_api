@@ -4,6 +4,33 @@
 -- Strict SECURITY DEFINER, schema-qualified, parameterized contract
 -- ============================================================================
 
+-- The sign-in of an email address in one academy context (045_account_contexts): the account made for that academy and
+-- portal ('staff' or 'parent'), else an older global account that already opens that academy in that portal.
+-- NULL when the email has no sign-in there yet: callers then create one for this context only, so an account of
+-- another academy (or of the other portal) is never reused, and its password never shown or changed.
+CREATE OR REPLACE FUNCTION identity_app.fn_context_account(
+    p_tenant_id UUID,
+    p_portal VARCHAR(10),
+    p_email VARCHAR(255)
+) RETURNS UUID
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = identity_app, tenant, public
+AS $$
+    SELECT u.user_id
+    FROM identity_app.users u
+    WHERE p_email IS NOT NULL
+      AND lower(u.email) = lower(trim(p_email))
+      AND ((u.account_tenant_id = p_tenant_id AND u.account_portal = p_portal)
+           OR (u.account_tenant_id IS NULL AND EXISTS (
+                SELECT 1 FROM tenant.memberships m
+                WHERE m.user_id = u.user_id AND m.tenant_id = p_tenant_id
+                  AND (CASE WHEN m.role = 'Guardian' THEN 'parent' ELSE 'staff' END) = p_portal)))
+    ORDER BY (u.account_tenant_id IS NOT NULL) DESC, u.created_at
+    LIMIT 1
+$$;
+
 CREATE OR REPLACE FUNCTION platform.fn_plan_list()
 RETURNS JSONB
 LANGUAGE sql
@@ -99,15 +126,14 @@ BEGIN
     VALUES (v_tenant_id, v_plan.plan_tier, 'active', v_plan.max_seats, v_plan.max_branches, v_plan.price_monthly);
 
     IF p_admin_email IS NOT NULL THEN
-        SELECT user_id INTO v_admin_id FROM identity_app.users WHERE lower(email) = lower(p_admin_email);
-        IF v_admin_id IS NULL THEN
-            IF p_admin_password_hash IS NULL THEN
-                RAISE EXCEPTION 'A password is required for the new academy admin' USING ERRCODE = '22023';
-            END IF;
-            INSERT INTO identity_app.users (email, password_hash, full_name, email_verified_at)
-            VALUES (lower(p_admin_email), p_admin_password_hash, COALESCE(p_admin_name, p_admin_email), clock_timestamp())
-            RETURNING user_id INTO v_admin_id;
+        -- A new academy is a new account context: its admin gets a sign-in of this academy with its own password, even
+        -- when the email already signs in elsewhere (045_account_contexts). That other sign-in is not touched.
+        IF p_admin_password_hash IS NULL THEN
+            RAISE EXCEPTION 'A password is required for the new academy admin' USING ERRCODE = '22023';
         END IF;
+        INSERT INTO identity_app.users (email, password_hash, full_name, email_verified_at, account_tenant_id, account_portal)
+        VALUES (lower(p_admin_email), p_admin_password_hash, COALESCE(p_admin_name, p_admin_email), clock_timestamp(), v_tenant_id, 'staff')
+        RETURNING user_id INTO v_admin_id;
         INSERT INTO tenant.memberships (tenant_id, user_id, branch_id, role, title, permissions)
         VALUES (v_tenant_id, v_admin_id, NULL, 'TenantAdmin', 'Academy Administrator', ARRAY['*']);
     END IF;
@@ -529,19 +555,24 @@ BEGIN
         RAISE EXCEPTION 'Branch not found' USING ERRCODE = 'P0002';
     END IF;
 
-    SELECT user_id INTO v_user_id FROM identity_app.users WHERE lower(email) = lower(p_email);
-    IF v_user_id IS NULL THEN
-        INSERT INTO identity_app.users (email, password_hash, full_name, phone, email_verified_at, phone_verified_at)
-        VALUES (
-            lower(p_email),
-            p_password_hash,
-            p_full_name,
-            p_phone,
-            CASE WHEN p_email IS NOT NULL THEN clock_timestamp() ELSE NULL END,
-            CASE WHEN p_phone IS NOT NULL THEN clock_timestamp() ELSE NULL END
-        )
-        RETURNING user_id INTO v_user_id;
+    -- One staff sign-in per email in this academy: an existing one is a duplicate, never a second account. A sign-in of
+    -- another academy, or this academy's parent portal, is separate: this staff member gets their own account and password.
+    v_user_id := identity_app.fn_context_account(p_tenant_id, 'staff', p_email);
+    IF v_user_id IS NOT NULL THEN
+        RAISE EXCEPTION 'This email already belongs to a staff member of this academy. Use Reset password to send them new sign-in details.' USING ERRCODE = '23505';
     END IF;
+    INSERT INTO identity_app.users (email, password_hash, full_name, phone, email_verified_at, phone_verified_at, account_tenant_id, account_portal)
+    VALUES (
+        lower(p_email),
+        p_password_hash,
+        p_full_name,
+        p_phone,
+        CASE WHEN p_email IS NOT NULL THEN clock_timestamp() ELSE NULL END,
+        CASE WHEN p_phone IS NOT NULL THEN clock_timestamp() ELSE NULL END,
+        p_tenant_id,
+        'staff'
+    )
+    RETURNING user_id INTO v_user_id;
 
     INSERT INTO tenant.memberships (tenant_id, user_id, branch_id, role, title)
     VALUES (p_tenant_id, v_user_id, p_branch_id, p_role, p_title)

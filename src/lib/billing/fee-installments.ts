@@ -703,7 +703,14 @@ export async function postCoursePayment(tx: Queryable, params: ProcessPaymentPar
     if (!Number.isFinite(amount) || amount <= 0 || Math.abs(amount * 100 - Math.round(amount * 100)) > 1e-6) {
         throw billingError('invalid', 'Payment amount must be a positive amount with at most two decimals.');
     }
-    const paidOn = params.paymentDate ? new Date(params.paymentDate) : new Date();
+    // A chosen date of today is the moment of recording. An earlier date has no known time: it is kept at 12:00 UTC (the
+    // same calendar day in every academy time zone) and receipts show only its date. A later date than the academy's
+    // today is refused. It used to be stored as midnight UTC, so receipts showed "5:30 am" for every payment (QA B-11).
+    const dateOnly = params.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(params.paymentDate) ? params.paymentDate : null;
+    const today = dateOnly ? await academyToday(tx, tenantId) : null;
+    if (dateOnly && today && dateOnly > today) throw billingError('invalid', 'Payment date cannot be in the future.');
+    const paidOn = !params.paymentDate || (dateOnly && dateOnly === today) ? new Date()
+        : dateOnly ? new Date(`${dateOnly}T12:00:00.000Z`) : new Date(params.paymentDate);
     if (Number.isNaN(paidOn.getTime())) throw billingError('invalid', 'Payment date is not valid.');
     if (paidOn.getTime() > Date.now() + 86400000) throw billingError('invalid', 'Payment date cannot be in the future.');
     // Back-dating is for late paperwork, not for rewriting old periods
@@ -1177,11 +1184,22 @@ export async function reconcileFeePaymentOrders(params: { tenantId: string; stud
 
 /** Marks an online attempt as failed. The order can still be paid later; nothing is posted. */
 export async function failFeePaymentOrder(params: { orderId: string; reason: string; portal?: { tenantId: string; studentId: string } }): Promise<boolean> {
-    const rows = await query<{ order_id: string }>(
-        `UPDATE billing.payment_orders SET status = 'failed', failure_reason = $2, failed_at = clock_timestamp()
-         WHERE order_id = $1 AND status IN ('created', 'failed')
-           AND ($3::uuid IS NULL OR (tenant_id = $3::uuid AND student_id = $4::uuid)) RETURNING order_id`,
+    const rows = await query<{ order_id: string; tenant_id: string; amount: string; student: string; branch_id: string | null }>(
+        `UPDATE billing.payment_orders po SET status = 'failed', failure_reason = $2, failed_at = clock_timestamp()
+         FROM academics.students s
+         WHERE po.order_id = $1 AND po.status IN ('created', 'failed') AND s.student_id = po.student_id
+           AND ($3::uuid IS NULL OR (po.tenant_id = $3::uuid AND po.student_id = $4::uuid))
+         RETURNING po.order_id, po.tenant_id, po.amount::text, btrim(s.first_name || ' ' || s.last_name) AS student, s.branch_id`,
         [params.orderId, params.reason.slice(0, 300), params.portal?.tenantId ?? null, params.portal?.studentId ?? null]);
-    if (rows.length > 0) return true;
+    if (rows.length > 0) {
+        // Finance hears of a failed online payment once (the order id keeps a repeated failure callback silent)
+        const { emitNotification } = await import('@/lib/notifications/service');
+        await emitNotification({
+            tenantId: rows[0].tenant_id, branchId: rows[0].branch_id, module: 'payments', eventType: 'payment.failed',
+            title: 'Online payment failed', message: `${rows[0].student}: a payment of ${Number(rows[0].amount).toFixed(2)} failed. ${params.reason.slice(0, 120)}`,
+            entityType: 'payment_order', entityId: rows[0].order_id, link: '/dashboard/finance?tab=payments', dedupeKey: `payment-failed-${rows[0].order_id}`,
+        });
+        return true;
+    }
     return (await query(`SELECT 1 FROM billing.payment_orders WHERE order_id = $1`, [params.orderId])).length > 0;
 }

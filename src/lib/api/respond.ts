@@ -54,6 +54,10 @@ export function fail(err: unknown, context: Correlated, req: NextRequest) {
     if (typeof status === 'number' && Number.isInteger(status) && status >= 400 && status < 500) {
         return problem(context, req, status, STATUS_TITLES[status] ?? 'Request Error', (err as Error).message);
     }
+    // An outside service failed (e.g. the email server, see lib/mailer.ts): its message is written for the user
+    if (status === 502 || status === 503) {
+        return problem(context, req, status, status === 502 ? 'Email Not Sent' : 'Email Not Configured', (err as Error).message);
+    }
     // Unexpected errors are logged in full but never shown: messages can contain SQL or internal details
     console.error(`[${context.correlationId}]`, err);
     return problem(context, req, 500, 'Internal Server Error', `An unexpected error occurred. Reference: ${context.correlationId}`);

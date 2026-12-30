@@ -1,3 +1,4 @@
+import { requireModuleInAcademy } from '@/lib/activities/academy-type';
 import { NextRequest } from 'next/server';
 import { callFn, query } from '@/lib/db/db';
 import * as v from '@/lib/api/validate';
@@ -13,6 +14,7 @@ import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { requireStudentInScope, batchInScope } from '@/lib/api/scope';
 import { branchForWrite, readObject, requireRecordInScope } from '@/lib/activities/scope';
+import { financeSchema } from '@/lib/finance/schema';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -27,13 +29,27 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'facilities');
         const date = req.nextUrl.searchParams.get('date');
         if (date && !DATE.test(date)) return problem(context, req, 400, 'Validation Error', 'date must be YYYY-MM-DD.');
         // A real calendar date (2026-02-30 → friendly 400, QA S-004); default: the academy's today, not UTC
         const day = date ? v.date(date, 'date') : await academyToday({ query }, context.tenantId);
-        const rows = await callFn<Array<{ branchId: string | null }>>('activities.fn_facility_list', context.tenantId, context.branchId, day);
+        const rows = await callFn<Array<{ branchId: string | null; bookings?: Array<{ bookingId: string }> }>>('activities.fn_facility_list', context.tenantId, context.branchId, day);
+        // Payment of each booking (migration 047): a paid booking counts as facility revenue in Finance
+        const paid = new Map<string, Record<string, unknown>>();
+        const ids = rows.flatMap(f => (f.bookings ?? []).map(b => b.bookingId)).filter(Boolean);
+        if (ids.length > 0 && (await financeSchema()).bookingPayments) {
+            for (const p of await query<{ booking_id: string; payment_status: string; paid_on: string | null; payment_method: string | null; payment_reference: string | null }>(
+                `SELECT booking_id, payment_status, paid_on::text, payment_method, payment_reference FROM activities.facility_bookings WHERE tenant_id = $1 AND booking_id = ANY($2::uuid[])`,
+                [context.tenantId, ids])) {
+                paid.set(p.booking_id, { paymentStatus: p.payment_status, paidOn: p.paid_on, paymentMethod: p.payment_method, paymentReference: p.payment_reference });
+            }
+        }
         // Academy-wide facilities are booked by users of all branches only (requireRecordInScope); the screen hides Book for the others
-        return ok(context, rows.map(f => ({ ...f, canEdit: !(context.restrictedBranchId && !f.branchId) })));
+        return ok(context, rows.map(f => ({
+            ...f, canEdit: !(context.restrictedBranchId && !f.branchId),
+            bookings: (f.bookings ?? []).map(b => ({ ...b, ...(paid.get(b.bookingId) ?? {}) })),
+        })));
     } catch (err) {
         return fail(err, context, req);
     }
@@ -43,6 +59,7 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'attendance.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'facilities');
         const body = await readObject(req);
         if (body?.action === 'book') {
             await requireRecordInScope(context, 'facility', body.facilityId);
@@ -74,6 +91,7 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'attendance.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'facilities');
         const body = await readObject(req);
         if (body?.action === 'cancel-booking') {
             await requireRecordInScope(context, 'booking', body.bookingId);

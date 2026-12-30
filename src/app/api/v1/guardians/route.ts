@@ -3,7 +3,7 @@ import { callFn, query } from '@/lib/db/db';
 import { enableGuardianLogin } from '@/lib/guardian-login';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { requireGuardianInScope, requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
+import { requireGuardianInScope, requireStudentInScope, studentIdsVisible } from '@/lib/api/scope';
 import * as v from '@/lib/api/validate';
 
 /** Branch-restricted users (and Staff limited to batches) may only link students they can reach (403 otherwise). */
@@ -17,7 +17,7 @@ import { emitNotification } from '@/lib/notifications/service';
 const RELATIONSHIPS = ['Parent', 'Mother', 'Father', 'Guardian', 'Grandparent', 'Other'];
 const EMAIL_TAKEN = 'A parent with this email already exists. Link the student to them instead.';
 const SIGN_IN_TAKEN = 'This email is already used by another sign-in.';
-const SIGN_IN_EMAIL = { users_email_key: SIGN_IN_TAKEN, idx_users_email_lower: SIGN_IN_TAKEN };
+const SIGN_IN_EMAIL = { users_email_key: SIGN_IN_TAKEN, idx_users_email_lower: SIGN_IN_TAKEN, ux_users_email_context: SIGN_IN_TAKEN };
 
 /** 2–100 letters (spaces, apostrophes and hyphens allowed), trimmed. */
 function personName(value: unknown, label: string): string {
@@ -77,7 +77,8 @@ export async function GET(req: NextRequest) {
             context.tenantId,
             context.branchId
         );
-        const students = await studentIdsInScope(context);
+        // Branch managers see only their branch's children of a shared parent, and only their invoices and payments (QA-A-07)
+        const students = await studentIdsVisible(context);
         const scopedGuardians = students
             ? guardians.map(g => ({ ...g, students: g.students.filter(s => students.has(s.studentId)) })).filter(g => g.students.length > 0)
             : guardians;
@@ -289,11 +290,25 @@ export async function PUT(req: NextRequest) {
         const [taken] = await query(`SELECT 1 FROM academics.guardians WHERE tenant_id = $1 AND lower(email) = $2 AND guardian_id <> $3 LIMIT 1`,
             [context.tenantId, email, guardianId]);
         if (taken) return problem(context, req, 409, 'Conflict', EMAIL_TAKEN);
-        // The portal sign-in follows the parent's email, and sign-in emails are unique across ClassSphere
+        // The portal sign-in follows the parent's email. Emails are unique within an account context (045_account_contexts):
+        // the same email may sign in to another academy or this academy's staff panel, but not as another parent here.
         if (current.user_id) {
-            const [otherSignIn] = await query(`SELECT 1 FROM identity_app.users WHERE lower(email) = $1 AND user_id <> $2 LIMIT 1`, [email, current.user_id]);
+            const [otherSignIn] = await query(
+                `SELECT 1 FROM identity_app.users o, identity_app.users me
+                 WHERE me.user_id = $2 AND lower(o.email) = $1 AND o.user_id <> $2
+                   AND ((o.account_tenant_id IS NOT DISTINCT FROM me.account_tenant_id AND o.account_portal IS NOT DISTINCT FROM me.account_portal)
+                        OR o.user_id = identity_app.fn_context_account($3, 'parent', $1))
+                 LIMIT 1`, [email, current.user_id, context.tenantId]);
             if (otherSignIn) return problem(context, req, 409, 'Conflict', SIGN_IN_TAKEN);
         }
+
+        // The list replaces the parent's links, but a branch user only sees (and sends) their own children: links to
+        // children they cannot see are kept as they are (QA-A-08)
+        const visible = studentIds.length > 0 ? await studentIdsVisible(context) : null;
+        const hidden = !visible ? [] : (await query<{ student_id: string; is_primary: boolean }>(
+            `SELECT student_id, is_primary FROM academics.student_guardian_links WHERE tenant_id = $1 AND guardian_id = $2`,
+            [context.tenantId, guardianId])).filter(l => !visible.has(l.student_id) && !studentIds.includes(l.student_id));
+        const linkIds = [...studentIds, ...hidden.map(l => l.student_id)];
 
         const result = await callFn('academics.fn_guardian_update',
             context.tenantId,
@@ -304,9 +319,13 @@ export async function PUT(req: NextRequest) {
             phone,
             email,
             isPrimary !== undefined ? Boolean(isPrimary) : null,
-            studentIds.length > 0 ? studentIds : null,
+            linkIds.length > 0 ? linkIds : null,
             context.actorId
         );
+        for (const l of hidden) {
+            await query(`UPDATE academics.student_guardian_links SET is_primary = $4 WHERE tenant_id = $1 AND guardian_id = $2 AND student_id = $3`,
+                [context.tenantId, guardianId, l.student_id, l.is_primary]);
+        }
         if (photo !== undefined && (await hasPhotoColumn())) {
             await query(`UPDATE academics.guardians SET photo = $1 WHERE tenant_id = $2 AND guardian_id = $3`, [photo, context.tenantId, guardianId]);
         }

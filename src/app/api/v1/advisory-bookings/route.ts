@@ -1,3 +1,4 @@
+import { refuseHiddenPage } from '@/lib/api/hidden-pages';
 import { NextRequest } from 'next/server';
 import { query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
@@ -21,6 +22,8 @@ interface AdvisoryBooking {
 export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
+    const hidden = refuseHiddenPage(context, req, 'advisory');
+    if (hidden) return hidden;
 
     try {
         const scopedStudents = await studentIdsVisible(context); // Branch Managers: their branch only (QA BUG-P-03)

@@ -1,8 +1,9 @@
 import { NextRequest } from 'next/server';
-import { callFn, query } from '@/lib/db/db';
+import { callFn, query, withTransaction } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { invoiceIdsInScope } from '@/lib/api/scope';
+import { invoiceIdsInScope, requireStudentInScope } from '@/lib/api/scope';
+import { writeAudit } from '@/lib/billing/credit-ledger';
 import { emitNotification } from '@/lib/notifications/service';
 import * as v from '@/lib/api/validate';
 
@@ -51,7 +52,14 @@ export async function GET(req: NextRequest) {
                 itemsByInvoice.set(row.invoice_id, list);
             }
         }
-        const enrichedInvoices = visibleInvoices.map(i => ({ ...i, items: itemsByInvoice.get(i.invoiceId) ?? [] }));
+        // Which invoices the Void action applies to: unpaid, no credit, no payment awaiting verification, not a fee plan installment (QA B-07)
+        const voidable = new Set(invoiceIds.length === 0 ? [] : (await query<{ invoice_id: string }>(
+            `SELECT i.invoice_id FROM billing.invoices i
+             WHERE i.tenant_id = $1 AND i.invoice_id = ANY($2::uuid[]) AND i.status NOT IN ('void', 'cancelled', 'paid', 'partially_paid')
+               AND i.paid_amount = 0 AND i.credit_applied = 0 AND i.enrollment_plan_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM billing.payments p WHERE p.invoice_id = i.invoice_id AND p.status = 'verification_pending')`,
+            [context.tenantId, invoiceIds])).map(r => r.invoice_id));
+        const enrichedInvoices = visibleInvoices.map(i => ({ ...i, items: itemsByInvoice.get(i.invoiceId) ?? [], voidable: voidable.has(i.invoiceId) }));
 
         if (!allowed) return ok(context, { ...ledger, invoices: enrichedInvoices, aging });
 
@@ -129,6 +137,66 @@ export async function POST(req: NextRequest) {
             entityType: 'invoice',
             link: '/dashboard/invoices',
             createdBy: context.actorId,
+        });
+        return ok(context, result);
+    } catch (err) {
+        return fail(err, context, req);
+    }
+}
+
+/**
+ * Voids an unpaid invoice: a month billed by mistake or a wrong one-off charge (QA B-07). A reason is required; the
+ * invoice stays on record under "Voided" with its amounts, and the audit log keeps who voided it, when and why.
+ * Refused whenever money is involved: a posted payment or one awaiting verification, credit applied to it, or an
+ * installment of a fee plan (those are changed through the schedule adjustment on the Dues page, which keeps the plan
+ * and its credit consistent). Recorded payments are not reversed here.
+ */
+export async function PATCH(req: NextRequest) {
+    const context = await authorize(req, 'billing.write');
+    if (context instanceof Response) return context;
+    try {
+        const body = await req.json().catch(() => ({}));
+        if (body?.action !== 'void') return problem(context, req, 400, 'Validation Error', `Unrecognized action '${body?.action ?? ''}'.`);
+        const invoiceId = v.uuid(body.invoiceId, 'Invoice') as string;
+        const reason = v.requiredText(body.reason, 'Reason for voiding', { min: 5, max: 500 });
+        const [found] = await query<{ student_id: string }>(
+            `SELECT student_id FROM billing.invoices WHERE tenant_id = $1 AND invoice_id = $2`, [context.tenantId, invoiceId]);
+        if (!found) return problem(context, req, 404, 'Not Found', 'Invoice not found.');
+        // Same reach as the invoice list: the student's branch, and for Staff their own batches
+        await requireStudentInScope(context, found.student_id);
+        const allowed = await invoiceIdsInScope(context);
+        if (allowed && !allowed.has(invoiceId)) return problem(context, req, 403, 'Forbidden', 'This invoice is not in a batch assigned to you.');
+
+        const result = await withTransaction(async tx => {
+            const [inv] = await tx.query<{
+                invoice_number: string; status: string; total_amount: string; paid_amount: string; balance_amount: string; credit_applied: string;
+                enrollment_plan_id: string | null; designation: string; billing_period: string; student_id: string; pending: number;
+            }>(
+                `SELECT i.invoice_number, i.status, i.total_amount::text, i.paid_amount::text, i.balance_amount::text, i.credit_applied::text,
+                        i.enrollment_plan_id, i.designation, i.billing_period, i.student_id,
+                        (SELECT COUNT(*)::int FROM billing.payments p WHERE p.invoice_id = i.invoice_id AND p.status = 'verification_pending') AS pending
+                 FROM billing.invoices i WHERE i.tenant_id = $1 AND i.invoice_id = $2 FOR UPDATE`, [context.tenantId, invoiceId]);
+            if (!inv) throw Object.assign(new Error('Invoice not found.'), { code: 'P0002' });
+            if (inv.status === 'void' || inv.status === 'cancelled') throw Object.assign(new Error('This invoice is already void.'), { code: '23505' });
+            if (Number(inv.paid_amount) > 0 || inv.status === 'paid' || inv.status === 'partially_paid') {
+                v.invalid('Only an unpaid invoice can be voided. This invoice has a payment recorded against it.');
+            }
+            if (inv.pending > 0) v.invalid('This invoice has a payment awaiting verification. Verify or reject it before voiding the invoice.');
+            if (Number(inv.credit_applied) > 0) v.invalid('Credit was applied to this invoice. Change it through the fee plan schedule on the Dues page instead.');
+            if (inv.enrollment_plan_id) {
+                v.invalid('This invoice is an installment of a fee plan. Change or remove it through the fee plan schedule on the Dues page instead.');
+            }
+            await tx.query(
+                `UPDATE billing.invoices SET status = 'void', overdue_status = 'cancelled', balance_amount = 0, updated_at = clock_timestamp()
+                 WHERE tenant_id = $1 AND invoice_id = $2`, [context.tenantId, invoiceId]);
+            await writeAudit(tx, {
+                tenantId: context.tenantId, actorId: context.actorId, action: 'billing.invoice_voided', entityType: 'invoice', entityId: invoiceId,
+                details: {
+                    invoiceNumber: inv.invoice_number, studentId: inv.student_id, designation: inv.designation, billingPeriod: inv.billing_period,
+                    amount: Number(inv.total_amount), balanceVoided: Number(inv.balance_amount), previousStatus: inv.status, reason,
+                },
+            });
+            return { invoiceId, invoiceNumber: inv.invoice_number, status: 'void', reason };
         });
         return ok(context, result);
     } catch (err) {
