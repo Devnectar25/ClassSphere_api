@@ -467,10 +467,15 @@ export async function PUT(req: NextRequest) {
             installment_count: number | null;
             effective_start_date: string | null;
             effective_end_date: string | null;
+            discount_type: string | null;
+            discount_amount: string | null;
+            discount_percent: string | null;
+            is_active: boolean;
         }>(
             `SELECT course_id, branch_id, batch_id, subject_applicability, payment_mode,
                     installment_frequency, installment_count,
-                    effective_start_date::text, effective_end_date::text
+                    effective_start_date::text, effective_end_date::text,
+                    discount_type, discount_amount::text, discount_percent::text, is_active
              FROM billing.fee_plans
              WHERE plan_id = $1 AND tenant_id = $2`,
             [planId, context.tenantId]
@@ -504,7 +509,15 @@ export async function PUT(req: NextRequest) {
         const subtotal = items
             ? items.reduce((t, it) => t + Math.round(it.amount * 100), 0) / 100
             : Number(stored?.total ?? 0);
-        const discount = planDiscount(body, subtotal);
+        // Discount fields that are not sent keep the stored discount, as omitted items do (QA B-09: a rename wiped it)
+        const sent = (x: unknown) => x !== undefined;
+        const discountBody = sent(body.discountType) || sent(body.discountPercent) || sent(body.discountAmount)
+            ? {
+                discountType: body.discountType ?? (sent(body.discountAmount) && !sent(body.discountPercent) ? 'flat' : sent(body.discountPercent) ? 'percent' : existingPlan.discount_type),
+                discountPercent: body.discountPercent, discountAmount: body.discountAmount,
+            }
+            : { discountType: existingPlan.discount_type, discountPercent: existingPlan.discount_percent, discountAmount: existingPlan.discount_amount };
+        const discount = planDiscount(discountBody, subtotal);
 
         const relErr = await validatePlanRelations(context.tenantId, {
             branchId: resolvedBranchId,
@@ -514,7 +527,8 @@ export async function PUT(req: NextRequest) {
         });
         if (relErr) return problem(context, req, 400, 'Validation Error', relErr);
 
-        const activeFlag = isActive ?? true;
+        // An omitted active flag keeps the stored one, instead of re-activating a deactivated plan (QA B-09)
+        const activeFlag = typeof isActive === 'boolean' ? isActive : existingPlan.is_active;
         if (activeFlag) {
             const conflictName = await checkPlanConflict(context.tenantId, {
                 planId,

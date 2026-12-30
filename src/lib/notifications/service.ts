@@ -942,7 +942,9 @@ export async function notifyGuardians(input: Omit<EmitNotificationInput, 'recipi
         if (recipients.length === 0) return null;
         // The record the notification is about is in the link, so the portal can open and highlight that one item
         const focus = rest.entityId ? `&focus=${encodeURIComponent(String(rest.entityId))}` : '';
-        return await emitNotification({ ...rest, link: `/portal?page=${page}${focus}`, recipientUserIds: recipients });
+        // About one child: the portal opens on that child (a parent of several otherwise lands on whoever was selected)
+        const ward = studentIds && new Set(studentIds.map(String)).size === 1 ? `&ward=${encodeURIComponent(String(studentIds[0]))}` : '';
+        return await emitNotification({ ...rest, link: `/portal?page=${page}${focus}${ward}`, recipientUserIds: recipients });
     } catch (err) {
         console.error('[Notifications] notifyGuardians failed:', err);
         return null;

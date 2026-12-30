@@ -166,6 +166,8 @@ export async function resolveFeePlanForCourse(
         branchId?: string | null;
         tuitionAmount: number;
         templatePlanId?: string | null;
+        /** Without a chosen template, look for the most specific active plan (default). False: the catalogue fee, no template (QA B-01). */
+        autoResolve?: boolean;
     }
 ): Promise<ResolvedFeePlanBreakdown> {
     let plan: {
@@ -196,7 +198,8 @@ export async function resolveFeePlanForCourse(
         if (plan.course_id && plan.course_id !== opts.courseId) throw billingError('invalid', 'This fee plan belongs to a different course.');
         if (plan.branch_id && opts.branchId && plan.branch_id !== opts.branchId) throw billingError('invalid', 'This fee plan belongs to a different branch.');
         if (plan.batch_id && opts.batchId && plan.batch_id !== opts.batchId) throw billingError('invalid', 'This fee plan belongs to a different batch.');
-    } else {
+    } else if (opts.autoResolve !== false) {
+        // A branch or batch plan matches only that branch or batch, never a learner of another one (QA B-01)
         [plan] = await db.query(
             `SELECT plan_id, name, course_id, branch_id, batch_id, COALESCE(discount_type, 'percent') AS discount_type,
                     COALESCE(discount_amount, 0)::text AS discount_amount, discount_percent::text, is_active,
@@ -205,8 +208,8 @@ export async function resolveFeePlanForCourse(
              WHERE tenant_id = $1
                AND is_active = true
                AND (course_id IS NULL OR course_id = $2)
-               AND (branch_id IS NULL OR $3::uuid IS NULL OR branch_id = $3::uuid)
-               AND (batch_id IS NULL OR $4::uuid IS NULL OR batch_id = $4::uuid)
+               AND (branch_id IS NULL OR branch_id = $3::uuid)
+               AND (batch_id IS NULL OR batch_id = $4::uuid)
                AND (effective_start_date IS NULL OR effective_start_date <= CURRENT_DATE)
                AND (effective_end_date IS NULL OR effective_end_date >= CURRENT_DATE)
              ORDER BY
@@ -292,22 +295,21 @@ export async function resolveFeePlanForCourse(
     };
 }
 
-/** Course fee from the catalogue, less the discount of the chosen fee plan template. */
-export async function getCourseFee(db: Queryable, tenantId: string, course: { courseId: string; tuitionAmount: number }, templatePlanId: string | null) {
-    let discount = 0;
-    if (templatePlanId) {
-        const [plan] = await db.query<{ discount_percent: string; course_id: string | null; is_active: boolean }>(
-            `SELECT discount_percent::text, course_id, is_active FROM billing.fee_plans WHERE plan_id = $1 AND tenant_id = $2`,
-            [templatePlanId, tenantId]);
-        if (!plan) throw billingError('not_found', 'Fee plan not found.');
-        if (!plan.is_active) throw billingError('invalid', 'This fee plan is not active.');
-        if (plan.course_id && plan.course_id !== course.courseId) throw billingError('invalid', 'This fee plan belongs to a different course.');
-        // Same rounding as course enrollment: discounted fee to the whole rupee
-        const percent = Number(plan.discount_percent) || 0;
-        if (percent > 0) discount = fromMinor(toMinor(course.tuitionAmount) - Math.round(course.tuitionAmount * (1 - percent / 100)) * 100);
-    }
-    const courseFee = course.tuitionAmount;
-    return { courseFee, discount, netFee: fromMinor(toMinor(courseFee) - toMinor(discount)) };
+/**
+ * Course fee from the catalogue (plus the extra fee heads of the chosen template), less that template's discount, flat
+ * or percent. Only a chosen template counts, checked against the learner's branch and batch: the schedule preview and
+ * the saved fee plan both use this one calculation (QA B-01).
+ */
+export async function getCourseFee(
+    db: Queryable, tenantId: string,
+    course: { courseId: string; tuitionAmount: number; branchId?: string | null; batchId?: string | null },
+    templatePlanId: string | null,
+) {
+    const resolved = await resolveFeePlanForCourse(db, tenantId, {
+        courseId: course.courseId, batchId: course.batchId ?? null, branchId: course.branchId ?? null,
+        tuitionAmount: course.tuitionAmount, templatePlanId, autoResolve: false,
+    });
+    return { courseFee: resolved.grossTotal, discount: resolved.discount, netFee: resolved.netFee, resolved };
 }
 
 export async function nextInvoiceNumbers(tx: Queryable, tenantId: string, count: number): Promise<string[]> {
@@ -351,17 +353,9 @@ export async function createEnrollmentFeePlan(tx: Queryable, params: {
     // Without a first due date the schedule starts with the course
     const period = await getEnrollmentPeriod(tx, tenantId, enrollment.enrollmentId);
     const input: FeePlanInput = { ...params.input, firstDueDate: params.input.firstDueDate ?? period.firstDueDate };
-    const resolvedPlan = input.templatePlanId || !transfer
-        ? await resolveFeePlanForCourse(tx, tenantId, {
-            courseId: enrollment.courseId,
-            batchId: enrollment.batchId,
-            tuitionAmount: enrollment.tuitionAmount,
-            templatePlanId: input.templatePlanId,
-        })
-        : null;
-    const { courseFee, discount, netFee } = resolvedPlan
-        ? { courseFee: resolvedPlan.grossTotal, discount: resolvedPlan.discount, netFee: resolvedPlan.netFee }
-        : await getCourseFee(tx, tenantId, enrollment, input.templatePlanId);
+    // Only the template that was chosen applies; with none chosen the catalogue fee is billed, as the preview showed.
+    // A discount template of this or another branch is never picked on its own (QA B-01).
+    const { courseFee, discount, netFee, resolved: resolvedPlan } = await getCourseFee(tx, tenantId, enrollment, input.templatePlanId);
     if (netFee <= 0) throw billingError('invalid', `${enrollment.courseTitle} has no fee set in the course catalogue.`);
     const balance = await getCreditBalance(tx, tenantId, enrollment.studentId);
     if (toMinor(input.applyCredit) > toMinor(balance)) {

@@ -36,14 +36,17 @@ async function must(p: ReturnType<typeof call>) {
 }
 async function createInstructor(branchId: string | null, courseIds: string[] = [], batchIds: string[] = []) {
     const created = await must(call('staff', 'POST', boss(), {
-        body: { fullName: `Teacher ${++n}`, email: `teacher${n}.${randomUUID().slice(0, 6)}@example.com`, role: 'Instructor', branchId, title: 'Subject Teacher', assignments: { courseIds, batchIds } },
+        body: { fullName: `Teacher ${String.fromCharCode(65 + (++n % 26))}${n > 25 ? String.fromCharCode(65 + Math.floor(n / 26)) : ''}`, email: `teacher${n}.${randomUUID().slice(0, 6)}@example.com`, role: 'Instructor', branchId, title: 'Subject Teacher', assignments: { courseIds, batchIds } },
     }));
     const [m] = await query<{ user_id: string }>(`SELECT user_id FROM tenant.memberships WHERE membership_id = $1`, [created.membershipId]);
     return { membershipId: created.membershipId as string, userId: m.user_id };
 }
+let slot = 0;
 async function createBatch(name: string, courseId: string, branchId: string, instructorUserId?: string) {
+    // Each batch at its own hour: one instructor cannot teach two batches at the same time (QA-A-05)
+    const hour = String(6 + (slot++ % 16)).padStart(2, '0');
     return (await must(call('batches', 'POST', boss(), {
-        body: { name, courseId, branchId, instructorUserId, schedules: [{ weekday: 1, startTime: '10:00', endTime: '11:00' }] },
+        body: { name, courseId, branchId, instructorUserId, schedules: [{ weekday: 1, startTime: `${hour}:00`, endTime: `${hour}:45` }] },
     }))).batchId as string;
 }
 const instructorOf = async (batchId: string) => (await query<{ instructor_user_id: string | null }>(

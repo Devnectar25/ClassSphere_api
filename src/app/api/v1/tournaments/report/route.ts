@@ -1,3 +1,4 @@
+import { requireModuleInAcademy } from '@/lib/activities/academy-type';
 import { NextRequest } from 'next/server';
 import { query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
@@ -10,6 +11,7 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'tournaments');
         await requireTournamentSchema();
         const t = await loadTournament(context, req.nextUrl.searchParams.get('tournamentId'));
         const day = await today(context.tenantId);

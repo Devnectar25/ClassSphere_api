@@ -1,3 +1,4 @@
+import { refuseHiddenPage } from '@/lib/api/hidden-pages';
 import { NextRequest } from 'next/server';
 import { query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
@@ -50,6 +51,8 @@ export async function GET(req: NextRequest) {
             return ok(context, { cards });
         }
 
+        const hidden = refuseHiddenPage(context, req, 'id-cards');
+        if (hidden) return hidden;
         // Staff / Instructor / Branch-scoped / Admin access
         const allowedSet = await studentIdsInScope(context);
         if (studentId) {

@@ -35,7 +35,9 @@ async function access(context: RequestContext, enrollmentId: unknown): Promise<A
         // The responsible teacher, or branch / academy management; front-office staff may confirm that a class was held
         canConfirm: marks && (!isTeacher || ownBatch),
         canCorrect: marks && (isTeacher ? ownBatch : context.isPlatformAdmin || ['TenantAdmin', 'BranchManager'].includes(context.actorRole)),
-        canManual: allowed(context, 'billing.write'),
+        // Finance (or an academy administrator) only: branch managers also hold billing.write, but the consumed fee
+        // decides the credit a transferring learner gets back (QA B-14)
+        canManual: allowed(context, 'billing.write') && context.actorRole !== 'BranchManager',
         canRequest: allowed(context, 'students.write') || allowed(context, 'billing.write'),
         canSeeFees: allowed(context, 'billing.read'),
     };

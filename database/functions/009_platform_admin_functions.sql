@@ -1634,7 +1634,8 @@ DECLARE
 BEGIN
     -- If user_id not provided, find or create in identity_app.users
     IF v_user_id IS NULL AND p_email IS NOT NULL THEN
-        SELECT user_id INTO v_user_id FROM identity_app.users WHERE lower(email) = lower(p_email);
+        -- Platform team members use a global sign-in, never an academy's own account (045_account_contexts)
+        SELECT user_id INTO v_user_id FROM identity_app.users WHERE lower(email) = lower(p_email) AND account_tenant_id IS NULL;
         IF v_user_id IS NULL THEN
             INSERT INTO identity_app.users (email, full_name, is_active)
             VALUES (lower(p_email), COALESCE(p_full_name, p_email), TRUE)

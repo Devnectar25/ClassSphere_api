@@ -2,7 +2,7 @@ import { query, callFn } from '@/lib/db/db';
 import { type RequestContext as AuthContext } from '@/lib/api/context';
 import { batchInScope, staffScope } from '@/lib/api/scope';
 import { ensureAttendanceSchema } from '@/lib/attendance/schema';
-import { academyToday } from '@/lib/billing/course-period';
+import { academyToday, dateIn } from '@/lib/billing/course-period';
 import { notifyGuardians } from '@/lib/notifications/service';
 import { invalid, date as validDate, text, time, uuid } from '@/lib/api/validate';
 
@@ -955,6 +955,22 @@ export async function saveStudentAttendance(
     }
     const statuses = params.records.map(item => requireStatus(item.status));
     const remarksList = params.records.map(item => cleanRemarks(item.remarks));
+    // No attendance for a day before the learner joined the batch: the enrollment date is part of the fee record, and an
+    // earlier mark later blocks a course transfer. Same date rule as the fee-consumption check (B-13). Checked before saving.
+    if (params.records.length > 0) {
+        const joined = await query<{ name: string; enrolled_at: string | Date; timezone: string | null }>(
+            `SELECT s.first_name || ' ' || s.last_name AS name, e.enrolled_at, o.timezone
+             FROM academics.enrollments e
+             JOIN academics.students s ON s.student_id = e.student_id
+             JOIN tenant.organizations o ON o.tenant_id = e.tenant_id
+             WHERE e.tenant_id = $1 AND e.batch_id = $2::uuid AND e.student_id::text = ANY($3::text[])
+               AND e.status IN ('enrolled', 'confirmed', 'active', 'approved') AND e.enrolled_at IS NOT NULL`,
+            [context.tenantId, params.batchId, params.records.map(r => String(r.studentId))]);
+        for (const j of joined) {
+            const day = dateIn(j.timezone, new Date(j.enrolled_at));
+            if (params.sessionDate < day) invalid(`${j.name} joined this batch on ${day}; attendance cannot be recorded for ${params.sessionDate}.`);
+        }
+    }
 
     const subjectId = params.subjectId && params.subjectId !== 'all' ? params.subjectId : null;
     let savedCount = 0;

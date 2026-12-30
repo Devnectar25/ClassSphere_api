@@ -249,11 +249,26 @@ describe('tournaments', () => {
         await fails(call('events', 'PUT', admin, { body: { eventId: past, action: 'participants', participants: [] } }), 400, /completed or cancelled/);
     });
 
-    test('the same events table serves other categories', async () => {
-        await must(call('events', 'POST', admin, { body: { kind: 'recital', title: 'Spring Recital', eventDate: day(20) } }));
+    test('the same events table serves other categories, each only in its own academy type (QA BUG-C06)', async () => {
+        // A sports academy cannot schedule a recital, by any route
+        await fails(call('events', 'POST', admin, { body: { kind: 'recital', title: 'Spring Recital', eventDate: day(20) } }), 403, /academy type/);
+        await fails(call('events', 'GET', admin, { search: '?kind=recital' }), 403, /academy type/);
+        // As a music academy it can, and a music academy cannot run tournaments or teams
+        await query(`UPDATE tenant.organizations SET academy_type = 'Music' WHERE tenant_id = $1`, [tenantId]);
+        try {
+            await must(call('events', 'POST', admin, { body: { kind: 'recital', title: 'Spring Recital', eventDate: day(20) } }));
+            assert.equal((await must(call('events', 'GET', admin, { search: '?kind=recital' }))).length, 1);
+            await fails(call('events', 'POST', admin, { body: { kind: 'tournament', title: 'Chess Open', eventDate: day(9) } }), 403, /academy type/);
+            await fails(call('teams', 'POST', admin, { body: { name: 'Cricket XI' } }), 403, /academy type/);
+            await fails(call('memberships', 'GET', admin), 403, /academy type/);
+        } finally {
+            await query(`UPDATE tenant.organizations SET academy_type = 'Sports' WHERE tenant_id = $1`, [tenantId]);
+        }
         const kinds = (await must(call('events', 'GET', admin))).map((e: Json) => e.kind);
         assert.ok(kinds.includes('recital') && kinds.includes('tournament'));
-        assert.equal((await must(call('events', 'GET', admin, { search: '?kind=recital' }))).length, 1);
+        // A recital saved earlier cannot be changed while the academy is a sports academy
+        const recital = (await must(call('events', 'GET', admin))).find((e: Json) => e.kind === 'recital');
+        await fails(call('events', 'DELETE', admin, { search: `?eventId=${recital.eventId}` }), 403, /academy type/);
     });
 });
 
@@ -337,10 +352,16 @@ describe('skill assessments', () => {
         await fails(call('assessments', 'DELETE', admin, { search: `?assessmentId=${r.assessmentId}` }), 404);
     });
 
-    test('belt gradings reuse the same module without scores', async () => {
-        await must(call('assessments', 'POST', admin, { body: { kind: 'belt-grading', studentId: S.Kabir, title: 'Kyu exam', currentLevel: 'White Belt', targetLevel: 'Yellow Belt' } }));
-        assert.equal((await must(call('assessments', 'GET', admin, { search: '?kind=belt-grading' }))).length, 1);
-        assert.equal((await must(call('assessments', 'GET', admin, { search: '?kind=skill' }))).length, 0);
+    test('belt gradings reuse the same module without scores, in a karate academy only (QA BUG-C06)', async () => {
+        await fails(call('assessments', 'POST', admin, { body: { kind: 'belt-grading', studentId: S.Kabir, title: 'Kyu exam' } }), 403, /academy type/);
+        await query(`UPDATE tenant.organizations SET academy_type = 'Karate' WHERE tenant_id = $1`, [tenantId]);
+        try {
+            await must(call('assessments', 'POST', admin, { body: { kind: 'belt-grading', studentId: S.Kabir, title: 'Kyu exam', currentLevel: 'White Belt', targetLevel: 'Yellow Belt' } }));
+            assert.equal((await must(call('assessments', 'GET', admin, { search: '?kind=belt-grading' }))).length, 1);
+            await fails(call('assessments', 'GET', admin, { search: '?kind=skill' }), 403, /academy type/);
+        } finally {
+            await query(`UPDATE tenant.organizations SET academy_type = 'Sports' WHERE tenant_id = $1`, [tenantId]);
+        }
     });
 });
 
@@ -381,11 +402,21 @@ describe('equipment', () => {
         await fails(call('inventory', 'GET', admin, { search: '?kind=weapons' }), 400);
     });
 
-    test('uniforms for other categories live in the same module', async () => {
-        await must(call('inventory', 'POST', admin, { body: { kind: 'uniform', name: 'Karate Gi', sizeSpec: '150cm', totalQuantity: 10 } }));
-        assert.equal((await must(call('inventory', 'GET', admin, { search: '?kind=uniform' }))).length, 1);
+    test('uniforms for other categories live in the same module, in their own academy type (QA BUG-C06)', async () => {
+        await fails(call('inventory', 'POST', admin, { body: { kind: 'uniform', name: 'Karate Gi', sizeSpec: '150cm', totalQuantity: 10 } }), 403, /academy type/);
+        await query(`UPDATE tenant.organizations SET academy_type = 'Karate' WHERE tenant_id = $1`, [tenantId]);
+        let gi = '';
+        try {
+            await must(call('inventory', 'POST', admin, { body: { kind: 'uniform', name: 'Karate Gi', sizeSpec: '150cm', totalQuantity: 10 } }));
+            const list = await must(call('inventory', 'GET', admin, { search: '?kind=uniform' }));
+            assert.equal(list.length, 1);
+            gi = list[0].itemId;
+        } finally {
+            await query(`UPDATE tenant.organizations SET academy_type = 'Sports' WHERE tenant_id = $1`, [tenantId]);
+        }
         assert.ok((await must(call('inventory', 'GET', admin, { search: '?kind=equipment' }))).every((i: Json) => i.kind === 'equipment'));
-        await fails(call('inventory', 'POST', outsider, { body: { action: 'issue', itemId: (await must(call('inventory', 'GET', admin, { search: '?kind=uniform' })))[0].itemId, studentId: S.Stranger } }), 404);
+        await fails(call('inventory', 'POST', outsider, { body: { action: 'issue', itemId: gi, studentId: S.Stranger } }), 404);
+        await fails(call('inventory', 'POST', admin, { body: { action: 'issue', itemId: gi, studentId: S.Kabir } }), 403, /academy type/);
     });
 });
 

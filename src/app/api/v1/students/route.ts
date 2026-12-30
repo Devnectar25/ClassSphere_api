@@ -37,9 +37,17 @@ const STUDENT_STATUSES = ['active', 'on-hold', 'inquiry', 'completed', 'withdraw
 const PAYMENT_METHODS = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Razorpay'];
 const GUARDIAN_RELATIONSHIPS = ['Parent', 'Mother', 'Father', 'Guardian', 'Grandparent', 'Other'];
 const ACTIVE_ENROLLMENT = ['enrolled', 'confirmed', 'active', 'approved'];
+// A completed, cancelled or inactive batch takes no new learners (QA-A-04)
+const CLOSED_BATCH = ['completed', 'cancelled', 'inactive'];
 const MAX_PHOTO_BYTES = 2 * 1024 * 1024; // the UI's 2 MB limit, measured on the decoded image
 const GUARDIAN_EMAIL_TAKEN = 'A parent with this email already exists. Link the student to them instead.';
 const DUPLICATE_STUDENT_CODE = { students_tenant_id_enrollment_number_key: 'This Student ID is already in use in your academy. Please choose a unique Student ID.' };
+
+/** Recording a payment, setting a fee amount or discount, or voiding an invoice is Finance work (QA-A-01 / B-03). */
+function mayBill(context: { isPlatformAdmin: boolean; actorRole: Parameters<typeof can>[0] }): boolean {
+    return context.isPlatformAdmin || can(context.actorRole, 'billing.write');
+}
+const BILLING_ONLY = 'Your role can raise the course fee, but recording a payment, changing the fee amount, giving a discount or voiding an invoice is done by Finance or an administrator.';
 
 /** 2–100 letters (spaces, apostrophes and hyphens allowed), trimmed. */
 function personName(value: unknown, label: string): string {
@@ -610,8 +618,10 @@ export async function POST(req: NextRequest) {
             const batchId = String(body.batchId ?? '').trim();
             const enrollmentDateRaw = String(body.enrollmentDate ?? '').trim();
             const feePlanId = body.feePlanId ? String(body.feePlanId).trim() : null;
-            const rawFeeAmount = body.feeAmount !== undefined && body.feeAmount !== null && body.feeAmount !== '' ? Number(body.feeAmount) : null;
             const feeStatus = body.feeStatus ? String(body.feeStatus).trim().toLowerCase() : 'none';
+            // Without billing.write the course's own fee is invoiced and no payment is recorded (QA-A-01 / B-03)
+            if (feeStatus === 'paid' && !mayBill(context)) return problem(context, req, 403, 'Forbidden', BILLING_ONLY);
+            const rawFeeAmount = mayBill(context) && body.feeAmount !== undefined && body.feeAmount !== null && body.feeAmount !== '' ? Number(body.feeAmount) : null;
 
             // 1. Validate required fields
             if (!studentId || !branchId || !courseId || !batchId || !enrollmentDateRaw) {
@@ -662,8 +672,9 @@ export async function POST(req: NextRequest) {
                 tuition_amount: string;
                 start_date: string | null;
                 end_date: string | null;
+                status: string | null;
             }>(
-                `SELECT b.batch_id, b.name, b.course_id, b.branch_id, b.capacity,
+                `SELECT b.batch_id, b.name, b.course_id, b.branch_id, b.capacity, b.status,
                         c.title AS course_title, c.tuition_amount, b.start_date::text AS start_date, b.end_date::text AS end_date
                  FROM academics.batches b
                  JOIN academics.courses c ON c.course_id = b.course_id
@@ -682,6 +693,9 @@ export async function POST(req: NextRequest) {
 
             if (batch.branch_id && batch.branch_id !== branchId) {
                 return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' does not belong to the selected branch.`);
+            }
+            if (CLOSED_BATCH.includes(String(batch.status ?? '').toLowerCase())) {
+                return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' is ${batch.status}; it no longer takes new learners.`);
             }
 
             // A batch that has already started cannot be joined before its start (an upcoming batch may be joined ahead)
@@ -1249,8 +1263,21 @@ export async function POST(req: NextRequest) {
                 }
                 formattedGuardianPhone = formatMobile(gRawPhone, guardian.countryCode, true);
                 // One parent record per email: a known parent is linked, not created twice
-                const [taken] = await query(`SELECT 1 FROM academics.guardians WHERE tenant_id = $1 AND lower(email) = $2 LIMIT 1`, [context.tenantId, newGuardian.email]);
-                if (taken) return problem(context, req, 409, 'Conflict', GUARDIAN_EMAIL_TAKEN);
+                const [taken] = await query<{ first_name: string; last_name: string }>(
+                    `SELECT first_name, last_name FROM academics.guardians WHERE tenant_id = $1 AND lower(email) = $2 LIMIT 1`,
+                    [context.tenantId, newGuardian.email]
+                );
+                if (taken) {
+                    const existingName = `${taken.first_name ?? ''} ${taken.last_name ?? ''}`.trim();
+                    const who = existingName ? ` (${existingName})` : '';
+                    return problem(
+                        context,
+                        req,
+                        409,
+                        'Conflict',
+                        `A parent${who} with email "${newGuardian.email}" already exists. Use "Link Existing Guardian" in Step 2 to link this student to them.`
+                    );
+                }
             }
         }
 
@@ -1339,12 +1366,27 @@ export async function POST(req: NextRequest) {
             }
         }
 
+        // The branch must be one of this academy's branches, not only a well-formed id (QA-A-03)
+        if (context.branchId ?? branchId) {
+            const [own] = await query(`SELECT 1 FROM tenant.branches WHERE tenant_id = $1 AND branch_id = $2`, [context.tenantId, v.uuid(context.branchId ?? branchId, 'Branch')]);
+            if (!own) return problem(context, req, 404, 'Not Found', 'Branch not found.');
+        }
         // The batch must belong to the chosen course and to the student's branch (same rule as action=add-course)
         if (batchId) {
-            const [batch] = await query<{ name: string; course_id: string; branch_id: string | null }>(
-                `SELECT name, course_id, branch_id FROM academics.batches WHERE batch_id = $1 AND tenant_id = $2`,
-                [v.uuid(batchId, 'Batch'), context.tenantId]);
+            const [batch] = await query<{ name: string; course_id: string; branch_id: string | null; status: string | null; capacity: number; enrolled: number }>(
+                `SELECT b.name, b.course_id, b.branch_id, b.status, b.capacity,
+                        (SELECT COUNT(*) FROM academics.enrollments e WHERE e.batch_id = b.batch_id AND e.tenant_id = b.tenant_id AND e.status = ANY($3::text[]))::int AS enrolled
+                 FROM academics.batches b WHERE b.batch_id = $1 AND b.tenant_id = $2`,
+                [v.uuid(batchId, 'Batch'), context.tenantId, ACTIVE_ENROLLMENT]);
             if (!batch) return problem(context, req, 404, 'Not Found', 'Selected batch does not exist.');
+            // Same seat and status rules as action=add-course (QA-A-04)
+            if (CLOSED_BATCH.includes(String(batch.status ?? '').toLowerCase())) {
+                return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' is ${batch.status}; it no longer takes new learners.`);
+            }
+            const capacity = Number(batch.capacity) || 25;
+            if (capacity > 0 && batch.enrolled >= capacity) {
+                return problem(context, req, 400, 'Batch Full', `Selected batch '${batch.name}' has reached its maximum capacity (${batch.enrolled}/${capacity} seats).`);
+            }
             const chosenCourse = body.courseId || body.feeStructure?.courseId;
             if (chosenCourse && chosenCourse !== batch.course_id) {
                 return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' belongs to a different course.`);
@@ -1427,6 +1469,15 @@ export async function POST(req: NextRequest) {
             : (feeStructure.installments as Array<{ amount?: unknown }>).reduce((sum, i) => sum + (Number(i.amount) || 0), 0);
         if (initialPaymentAmount > invoicedTotal + 0.005) {
             return problem(context, req, 400, 'Validation Error', 'Initial payment cannot exceed the final fee.');
+        }
+
+        // Without billing.write the registration raises the course's own fee only: no payment, no discount, no fee typed in
+        // the form (QA-A-01 / B-03). Checked before the student is created, so nothing is half saved.
+        if (!mayBill(context)) {
+            const legacyPaid = !createsFeeInvoices && String(body.feeStatus ?? '').trim().toLowerCase() === 'paid';
+            if (initialPaymentAmount > 0 || legacyPaid || manualDiscount > 0) return problem(context, req, 403, 'Forbidden', BILLING_ONLY);
+            // Without a course the amount could only come from the form
+            if (createsFeeInvoices && !resolvedCourseId) return problem(context, req, 403, 'Forbidden', BILLING_ONLY);
         }
 
         // Branch-scoped users always enroll into their own branch
@@ -1684,7 +1735,8 @@ export async function POST(req: NextRequest) {
             }
         } else if (result?.studentId && (body.feeStatus === 'pending' || body.feeStatus === 'paid')) {
             const feeStatus = String(body.feeStatus).trim().toLowerCase();
-            const rawFeeAmount = body.feeAmount !== undefined && body.feeAmount !== null && body.feeAmount !== '' ? Number(body.feeAmount) : null;
+            // Without billing.write the course's fee is invoiced, not the amount in the form (QA-A-01 / B-03)
+            const rawFeeAmount = mayBill(context) && body.feeAmount !== undefined && body.feeAmount !== null && body.feeAmount !== '' ? Number(body.feeAmount) : null;
             let courseTitle = '';
             let amount = rawFeeAmount !== null && !isNaN(rawFeeAmount) && rawFeeAmount > 0 ? rawFeeAmount : 0;
 
@@ -1878,8 +1930,8 @@ export async function PUT(req: NextRequest) {
         if (!String(body.firstName ?? '').trim() || !String(body.lastName ?? '').trim() || !String(body.email ?? '').trim()) {
             return problem(context, req, 400, 'Validation Error', 'First name, last name, and email are required fields.');
         }
-        const [current] = await query<{ branch_id: string | null; first_name: string; last_name: string; email: string | null; photo: string | null }>(
-            `SELECT branch_id, first_name, last_name, email, profile->>'photo' AS photo FROM academics.students WHERE student_id = $1 AND tenant_id = $2`,
+        const [current] = await query<{ branch_id: string | null; first_name: string; last_name: string; email: string | null; photo: string | null; status: string | null }>(
+            `SELECT branch_id, first_name, last_name, email, profile->>'photo' AS photo, status FROM academics.students WHERE student_id = $1 AND tenant_id = $2`,
             [v.uuid(studentId, 'Student'), context.tenantId]
         );
         if (!current) return problem(context, req, 404, 'Not Found', 'Student not found.');
@@ -1895,11 +1947,17 @@ export async function PUT(req: NextRequest) {
         const rawPhone = body.phone ? String(body.phone).trim() : '';
         // The edit form sends "+91 9876543210" without a separate country code
         const phone = rawPhone ? formatMobile(rawPhone, body.countryCode ?? /^(\+\d{1,4})\s/.exec(rawPhone)?.[1]) : null;
-        const status = body.status ? String(body.status).trim() : 'active';
-        if (!STUDENT_STATUSES.includes(status)) {
+        // Status left out keeps the saved one: an edit must not re-activate a withdrawn learner (QA-A-06)
+        const status = body.status ? String(body.status).trim() : (current.status || 'active');
+        if (!STUDENT_STATUSES.includes(status) && !(status === current.status && !body.status)) {
             return problem(context, req, 400, 'Validation Error', 'Status must be Active, On-Hold, Inquiry, Completed or Withdrawn.');
         }
         const branchId = body.branchId ? v.uuid(body.branchId, 'Branch') : null;
+        // Only a branch of this academy (QA-A-03)
+        if (branchId && branchId !== current.branch_id) {
+            const [own] = await query(`SELECT 1 FROM tenant.branches WHERE tenant_id = $1 AND branch_id = $2`, [context.tenantId, branchId]);
+            if (!own) return problem(context, req, 404, 'Not Found', 'Branch not found.');
+        }
         const batchId = body.batchId ? v.uuid(body.batchId, 'Batch') : null;
 
         const photoInput = body.photo;
@@ -1951,8 +2009,8 @@ export async function PUT(req: NextRequest) {
                 `SELECT 1 FROM academics.enrollments WHERE tenant_id = $1 AND student_id = $2 AND batch_id = $3 AND status = ANY($4::text[])`,
                 [context.tenantId, studentId, batchId, ACTIVE_ENROLLMENT]);
             if (!already) {
-                const [batch] = await query<{ name: string; course_id: string; branch_id: string | null; capacity: number; course_title: string; enrolled: number }>(
-                    `SELECT b.name, b.course_id, b.branch_id, b.capacity, c.title AS course_title,
+                const [batch] = await query<{ name: string; course_id: string; branch_id: string | null; capacity: number; course_title: string; enrolled: number; status: string | null }>(
+                    `SELECT b.name, b.course_id, b.branch_id, b.capacity, c.title AS course_title, b.status,
                             (SELECT COUNT(*) FROM academics.enrollments e WHERE e.batch_id = b.batch_id AND e.tenant_id = b.tenant_id AND e.status = ANY($3::text[]))::int AS enrolled
                      FROM academics.batches b JOIN academics.courses c ON c.course_id = b.course_id
                      WHERE b.batch_id = $1 AND b.tenant_id = $2`,
@@ -1964,6 +2022,9 @@ export async function PUT(req: NextRequest) {
                 const studentBranch = newBranchId ?? oldBranchId;
                 if (studentBranch && batch.branch_id && batch.branch_id !== studentBranch) {
                     return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' does not belong to the student's branch.`);
+                }
+                if (CLOSED_BATCH.includes(String(batch.status ?? '').toLowerCase())) { // (QA-A-04)
+                    return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' is ${batch.status}; it no longer takes new learners.`);
                 }
                 const capacity = Number(batch.capacity) || 25;
                 if (capacity > 0 && batch.enrolled >= capacity) {
@@ -1979,6 +2040,26 @@ export async function PUT(req: NextRequest) {
                 if (dup) {
                     return problem(context, req, 409, 'Conflict', `Student is already actively enrolled in this course ("${batch.course_title}") in batch "${dup.batch_name}". Use Transfer Course to move them to another batch.`);
                 }
+            }
+        }
+
+        // Without billing.write the fee shortcut below may only raise the course fee for a learner with no invoice yet.
+        // Marking paid, changing the amount or voiding is Finance work; checked before anything is saved (QA-A-01 / B-03).
+        let feeShortcutAllowed = true;
+        const requestedFeeStatus = body.feeStatus ? String(body.feeStatus).trim().toLowerCase() : null;
+        if (requestedFeeStatus && !mayBill(context)) {
+            const [latest] = await query<{ total_amount: string; status: string }>(
+                `SELECT total_amount, status FROM billing.invoices WHERE student_id = $1 AND tenant_id = $2 AND status <> 'void' ORDER BY created_at DESC LIMIT 1`,
+                [studentId, context.tenantId]);
+            const sentAmount = body.feeAmount !== undefined && body.feeAmount !== null && body.feeAmount !== '' ? Number(body.feeAmount) : null;
+            if (latest) {
+                // The form sends back what it showed: that is no change; anything else is
+                const unpaid = (s: string) => s === 'paid' ? 'paid' : s === 'none' || s === 'void' ? 'none' : 'pending';
+                const sameAmount = sentAmount === null || Number.isNaN(sentAmount) || Math.abs(sentAmount - Number(latest.total_amount)) < 0.005;
+                if (unpaid(requestedFeeStatus) !== unpaid(latest.status) || !sameAmount) return problem(context, req, 403, 'Forbidden', BILLING_ONLY);
+                feeShortcutAllowed = false;
+            } else if (requestedFeeStatus === 'paid') {
+                return problem(context, req, 403, 'Forbidden', BILLING_ONLY);
             }
         }
 
@@ -2084,8 +2165,9 @@ export async function PUT(req: NextRequest) {
         }
 
         // Process fee status update if provided
-        const feeStatus = body.feeStatus ? String(body.feeStatus).trim().toLowerCase() : null;
-        const rawFeeAmount = body.feeAmount !== undefined && body.feeAmount !== null && body.feeAmount !== '' ? Number(body.feeAmount) : null;
+        const feeStatus = feeShortcutAllowed ? requestedFeeStatus : null;
+        // Without billing.write the course's fee is used, never an amount from the form (QA-A-01 / B-03)
+        const rawFeeAmount = mayBill(context) && body.feeAmount !== undefined && body.feeAmount !== null && body.feeAmount !== '' ? Number(body.feeAmount) : null;
 
         // The shortcut rewrites the latest invoice, so it is only for a single unpaid one: never for a student on an
         // installment schedule or when that invoice has payments
@@ -2107,7 +2189,8 @@ export async function PUT(req: NextRequest) {
 
             if (existingInvoices.length > 0) {
                 const inv = existingInvoices[0];
-                const amount = rawFeeAmount !== null && !isNaN(rawFeeAmount) && rawFeeAmount > 0 ? rawFeeAmount : Number(inv.total_amount);
+                // Marking paid settles the invoice at its own total; it never rewrites the total to the amount typed (QA-A-01)
+                const amount = feeStatus !== 'paid' && rawFeeAmount !== null && !isNaN(rawFeeAmount) && rawFeeAmount > 0 ? rawFeeAmount : Number(inv.total_amount);
 
                 if (feeStatus === 'paid') {
                     await query(
@@ -2209,6 +2292,12 @@ export async function PUT(req: NextRequest) {
                             `student-update-${studentId}-${Date.now()}`
                         ]
                     );
+                    // A tuition line, so the invoice counts in the fee-head report like every other tuition invoice (QA NEW-02, retest B)
+                    if (invRows[0]?.invoice_id) {
+                        await query(
+                            `INSERT INTO billing.invoice_items (tenant_id, invoice_id, item_type, description, amount) VALUES ($1, $2, 'tuition', $3, $4)`,
+                            [context.tenantId, invRows[0].invoice_id, designation, amount]);
+                    }
 
                     if (isPaid && invRows.length > 0) {
                         const rcpNo = generateReceiptNumber();
@@ -2247,6 +2336,9 @@ export async function PUT(req: NextRequest) {
                     status,
                     phone,
                     batchId: batchId || undefined,
+                    // The fee shortcut changes money, so the audit names it (QA-A-01)
+                    feeStatus: feeStatus || undefined,
+                    feeAmount: feeStatus && rawFeeAmount !== null ? rawFeeAmount : undefined,
                 })
             ]
         );

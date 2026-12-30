@@ -79,6 +79,9 @@ async function loadScope(context: RequestContext): Promise<StaffScope | null> {
 export async function batchInScope(context: RequestContext, batchId: string): Promise<boolean> {
     const scope = await staffScope(context);
     if (scope && !scope.batchIds.includes(String(batchId))) return false;
+    // No query here for unrestricted users: callers such as students/subjects run this inside a transaction, where the
+    // global query() would deadlock on PGlite. Routes that take a batch id from the request check the academy with
+    // requireAssignedBatch (QA B-20).
     if (!context.restrictedBranchId) return true;
     const [row] = await query(`SELECT 1 FROM academics.batches WHERE tenant_id = $1 AND batch_id = $2 AND branch_id = $3`, [context.tenantId, batchId, context.restrictedBranchId]);
     return Boolean(row);

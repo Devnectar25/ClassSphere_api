@@ -9,6 +9,35 @@ import { query } from '@/lib/db/db';
 import { notifyGuardians } from '@/lib/notifications/service';
 import { notifyEvent, readEvent } from '@/lib/notifications/activity';
 import { writeAudit } from '@/lib/billing/credit-ledger';
+import { academyCategory, requireKindInAcademy, requireRecordKindInAcademy } from '@/lib/activities/academy-type';
+import { invalid } from '@/lib/api/validate';
+import { raiseChargeInvoice, voidUnpaidCharge } from '@/lib/billing/charge-invoice';
+
+/** What an event's entry fee is called on its invoice; matches have no entry fee. */
+const ENTRY_NOUN: Record<string, string> = { tournament: 'Tournament', recital: 'Recital', performance: 'Performance', exhibition: 'Exhibition', grading: 'Grading' };
+/** Invoice key of one entrant's entry fee (tournaments keep their original key, so older invoices are still found). */
+const entryKey = (kind: string, eventId: string, studentId: string) => `${kind === 'tournament' ? 'tournament' : 'event'}-entry-${eventId}-${studentId}`;
+
+/** An event that will not take place bills nobody: the entrants' unpaid entry-fee invoices are voided, paid ones are kept (QA NEW-C1). */
+async function voidEntryCharges(tenantId: string, eventId: string, kind: string) {
+    if (!ENTRY_NOUN[kind]) return;
+    const entrants = await query<{ student_id: string }>(`SELECT student_id FROM activities.event_participants WHERE event_id = $1`, [eventId]);
+    for (const e of entrants) await voidUnpaidCharge(tenantId, entryKey(kind, eventId, e.student_id));
+}
+
+/**
+ * Clear messages for the fields the database words for sports (QA BUG-C08) or with an older limit (QA BUG-C16):
+ * the discipline of a recital or performance, and the entry fee (0 to 10,00,000).
+ */
+function checkEventFields(body: Record<string, unknown>) {
+    if (typeof body.discipline === 'string' && body.discipline.trim().length > 80) invalid('Discipline must be at most 80 characters.');
+    const fee = body.entryFee;
+    if (fee !== undefined && fee !== null && fee !== '') {
+        const n = Number(fee);
+        if (!Number.isFinite(n) || n < 0 || n > 1_000_000) invalid('Entry fee must be between 0 and 10,00,000.');
+        if (Math.round(n * 100) !== n * 100) invalid('Entry fee can have at most 2 decimals.');
+    }
+}
 
 /** Students taking part in an event: its entrants, the roster of the team playing a match, and the teams in a tournament's fixtures. */
 async function eventStudents(eventId: string): Promise<{ title: string; kind: string; ids: string[] }> {
@@ -57,6 +86,7 @@ export async function GET(req: NextRequest) {
     try {
         const kind = req.nextUrl.searchParams.get('kind');
         if (kind && !KINDS.includes(kind)) return problem(context, req, 400, 'Validation Error', 'Unknown event type.');
+        await requireKindInAcademy(context, 'event', kind);
         let rows = await callFn<Array<Record<string, unknown>>>('activities.fn_event_list', context.tenantId, context.branchId, kind || null);
         // Tournament Management (migration 043): drafts are flagged, and matches of individual tournaments (no team) are
         // managed on the tournament's page, not in Teams & Matches
@@ -78,6 +108,8 @@ export async function POST(req: NextRequest) {
     if (context instanceof Response) return context;
     try {
         const body = await readObject(req);
+        await requireKindInAcademy(context, 'event', body.kind);
+        checkEventFields(body);
         const payload = { ...body, eventId: null, branchId: branchForWrite(context, body?.branchId) };
         const result = await callFn<{ eventId: string }>('activities.fn_event_save', context.tenantId, context.actorId, payload);
         await notifyEvent(context, result.eventId, 'created');
@@ -102,6 +134,7 @@ export async function PUT(req: NextRequest) {
     try {
         const body = await readObject(req);
         await requireRecordInScope(context, 'event', body?.eventId);
+        await requireRecordKindInAcademy(context, 'event', body.eventId);
         if (await managedByTournaments(context.tenantId, body.eventId)) return problem(context, req, 409, 'Conflict', MANAGED);
         if (body.action === 'complete') {
             // Read once, so that every spelling the database accepts as true needs the manager's permission (S6-38)
@@ -126,6 +159,7 @@ export async function PUT(req: NextRequest) {
             const result = await callFn('activities.fn_event_cancel', context.tenantId, context.actorId, body.eventId, body.reason ?? null);
             await notifyEvent(context, body.eventId, 'cancelled');
             const ev = await eventStudents(body.eventId);
+            await voidEntryCharges(context.tenantId, body.eventId, ev.kind);
             await notifyGuardians({
                 tenantId: context.tenantId, studentIds: ev.ids, page: portalPage(ev.kind), module: 'students',
                 eventType: 'event.cancelled.parent', title: ev.kind === 'match' ? 'Match cancelled' : 'Event cancelled',
@@ -161,8 +195,10 @@ export async function PUT(req: NextRequest) {
                      WHERE e.tenant_id = $1 AND e.event_id = $2 AND NOT activities.student_in_branch(s.student_id, s.branch_id, e.branch_id)
                      ORDER BY 1`, [context.tenantId, body.eventId, added]);
                 if (outside.length > 0) {
+                    const category = await academyCategory(context.tenantId);
+                    const who = category === 'sports' ? 'athletes' : category === 'music' ? 'learners' : 'students';
                     return problem(context, req, 400, 'Validation Error',
-                        `Only athletes of ${outside[0].branch} can be entered. Not in this branch: ${outside.map(o => o.name).join(', ')}.`);
+                        `Only ${who} of ${outside[0].branch} can be entered. Not in this branch: ${outside.map(o => o.name).join(', ')}.`);
                 }
             }
             const result = await callFn('activities.fn_event_participants_set', context.tenantId, context.actorId, body.eventId, JSON.stringify(participants));
@@ -176,79 +212,15 @@ export async function PUT(req: NextRequest) {
             const removed = Array.from(before).filter(id => !afterIds.has(id));
             if (added.length > 0 || removed.length > 0) await notifyEvent(context, body.eventId, 'entries', { added: added.length, removed: removed.length });
 
-            if (evMeta?.kind === 'tournament' && entryFee > 0) {
+            // Every event with an entry fee (tournament, recital, performance, exhibition) bills each new entrant (QA BUG-C05)
+            const billed = Boolean(evMeta && ENTRY_NOUN[evMeta.kind]);
+            if (billed && entryFee > 0) {
                 const dueDate = evMeta.registration_deadline || evMeta.event_date;
-                const dueDt = new Date(`${dueDate}T00:00:00`);
-                const yyyymm = `${dueDt.getFullYear()}${String(dueDt.getMonth() + 1).padStart(2, '0')}`;
-                const period = dueDt.toLocaleString('en-US', { month: 'short', year: 'numeric' });
-                const designation = `Tournament Entry: ${evMeta.title}`.slice(0, 200);
-
+                const designation = `${ENTRY_NOUN[evMeta.kind]} Entry: ${evMeta.title}`;
                 for (const studentId of added) {
-                    const idempKey = `tournament-entry-${body.eventId}-${studentId}`;
-                    const [existingInv] = await query<{ invoice_id: string; status: string }>(
-                        `SELECT invoice_id, status FROM billing.invoices WHERE tenant_id = $1 AND idempotency_key = $2 LIMIT 1`,
-                        [context.tenantId, idempKey]
-                    );
-                    if (existingInv) {
-                        if (existingInv.status === 'void') {
-                            await query(
-                                `UPDATE billing.invoices
-                                 SET status = 'pending', subtotal_amount = $3, total_amount = $3, balance_amount = $3,
-                                     due_date = $4, designation = $5, updated_at = NOW()
-                                 WHERE tenant_id = $1 AND invoice_id = $2`,
-                                [context.tenantId, existingInv.invoice_id, entryFee, dueDate, designation]
-                            );
-                            await query(
-                                `UPDATE billing.invoice_items SET amount = $3, description = $4 WHERE tenant_id = $1 AND invoice_id = $2`,
-                                [context.tenantId, existingInv.invoice_id, entryFee, designation]
-                            );
-                        }
-                        continue;
-                    }
-
-                    const countRows = await query<{ count: string }>(
-                        `SELECT COUNT(*) AS count FROM billing.invoices WHERE tenant_id = $1 AND invoice_number LIKE $2`,
-                        [context.tenantId, `INV-${yyyymm}-%`]
-                    );
-                    let seq = parseInt(countRows[0]?.count || '0', 10) + 1;
-                    let invNo = `INV-${yyyymm}-${String(seq).padStart(4, '0')}`;
-                    while (true) {
-                        const clash = await query<{ invoice_id: string }>(
-                            `SELECT invoice_id FROM billing.invoices WHERE tenant_id = $1 AND invoice_number = $2 LIMIT 1`,
-                            [context.tenantId, invNo]
-                        );
-                        if (clash.length === 0) break;
-                        seq += 1;
-                        invNo = `INV-${yyyymm}-${String(seq).padStart(4, '0')}`;
-                    }
-
-                    const [invRow] = await query<{ invoice_id: string }>(
-                        `INSERT INTO billing.invoices (
-                            tenant_id, invoice_number, student_id, billing_period,
-                            subtotal_amount, total_amount, paid_amount, balance_amount,
-                            due_date, status, designation, idempotency_key
-                        ) VALUES ($1, $2, $3, $4, $5, $5, 0, $5, $6, 'pending', $7, $8)
-                        RETURNING invoice_id`,
-                        [context.tenantId, invNo, studentId, period, entryFee, dueDate, designation, idempKey]
-                    );
-                    if (invRow?.invoice_id) {
-                        await query(
-                            `INSERT INTO billing.invoice_items (tenant_id, invoice_id, item_type, description, amount)
-                             VALUES ($1, $2, 'fee_head', $3, $4)`,
-                            [context.tenantId, invRow.invoice_id, designation, entryFee]
-                        );
-                    }
+                    await raiseChargeInvoice({ tenantId: context.tenantId, studentId, amount: entryFee, designation, dueDate, key: entryKey(evMeta.kind, body.eventId, studentId) });
                 }
-
-                for (const studentId of removed) {
-                    const idempKey = `tournament-entry-${body.eventId}-${studentId}`;
-                    await query(
-                        `UPDATE billing.invoices
-                         SET status = 'void', balance_amount = 0, updated_at = NOW()
-                         WHERE tenant_id = $1 AND idempotency_key = $2 AND paid_amount = 0 AND status IN ('pending', 'overdue')`,
-                        [context.tenantId, idempKey]
-                    );
-                }
+                for (const studentId of removed) await voidUnpaidCharge(context.tenantId, entryKey(evMeta.kind, body.eventId, studentId));
             }
 
             if (added.length > 0) {
@@ -256,7 +228,7 @@ export async function PUT(req: NextRequest) {
                 await notifyGuardians({
                     tenantId: context.tenantId, studentIds: added, page: portalPage(ev.kind), module: 'students',
                     eventType: 'event.entered.parent', title: 'Entered for an event',
-                    message: evMeta?.kind === 'tournament' && entryFee > 0
+                    message: billed && entryFee > 0
                         ? `Your child has been entered for "${ev.title}". An entry fee invoice of ₹${entryFee} has been generated.`
                         : `Your child has been entered for "${ev.title}".`,
                     entityType: 'event', entityId: body.eventId, createdBy: context.actorId,
@@ -264,6 +236,7 @@ export async function PUT(req: NextRequest) {
             }
             return ok(context, result);
         }
+        checkEventFields(body);
         const payload: Record<string, unknown> = { ...body };
         if (context.restrictedBranchId || 'branchId' in body) payload.branchId = branchForWrite(context, body.branchId);
         const when = () => query<{ at: string; label: string }>(
@@ -298,6 +271,7 @@ export async function DELETE(req: NextRequest) {
     try {
         const eventId = req.nextUrl.searchParams.get('eventId');
         await requireRecordInScope(context, 'event', eventId);
+        await requireRecordKindInAcademy(context, 'event', eventId);
         if (await managedByTournaments(context.tenantId, eventId)) return problem(context, req, 409, 'Conflict', MANAGED);
         const [ev] = await query<{ title: string; kind: string; status: string; event_date: string }>(
             `SELECT title, kind, status, event_date::text FROM activities.events WHERE tenant_id = $1 AND event_id = $2`, [context.tenantId, eventId]);
@@ -306,6 +280,8 @@ export async function DELETE(req: NextRequest) {
         const entered = ev.status === 'scheduled' ? await eventStudents(eventId as string) : { ids: [] as string[] };
         // Fixtures of a deleted tournament are not played: they are cancelled, their past results stay (S6-41)
         if (ev.kind === 'tournament' && ev.status === 'scheduled') await callFn('activities.fn_event_cancel', context.tenantId, context.actorId, eventId, null);
+        // A deleted upcoming event bills nobody (QA NEW-C1); a completed one keeps its invoices
+        if (ev.status === 'scheduled') await voidEntryCharges(context.tenantId, eventId as string, ev.kind);
         await query('DELETE FROM activities.events WHERE tenant_id = $1 AND event_id = $2', [context.tenantId, eventId]);
         await writeAudit({ query }, {
             tenantId: context.tenantId, actorId: context.actorId, action: 'event.deleted', entityType: 'event', entityId: eventId as string,

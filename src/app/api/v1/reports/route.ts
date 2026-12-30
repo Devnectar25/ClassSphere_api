@@ -204,10 +204,15 @@ export async function GET(req: NextRequest) {
                             COALESCE(SUM(i.balance_amount) FILTER (WHERE i.status NOT IN ('void', 'cancelled', 'waived')), 0)::text AS outstanding_amount
                      FROM academics.courses c
                      LEFT JOIN academics.batches b ON b.course_id = c.course_id
+                     -- A branch manager counts only the enrollments of their branch: a batch there, or an academy-wide batch
+                     -- of a learner whose home branch it is (QA B-04: another branch's money was shown)
                      LEFT JOIN academics.enrollments e ON e.batch_id = b.batch_id
+                       AND ($2::uuid IS NULL OR b.branch_id = $2::uuid OR (b.branch_id IS NULL AND EXISTS (
+                           SELECT 1 FROM academics.students s WHERE s.student_id = e.student_id AND s.branch_id = $2::uuid)))
                      LEFT JOIN billing.invoices i ON i.enrollment_id = e.enrollment_id
                      WHERE c.tenant_id = $1
-                       AND ($2::uuid IS NULL OR c.branch_id IS NULL OR c.branch_id = $2::uuid OR b.branch_id = $2::uuid)
+                       AND ($2::uuid IS NULL OR c.branch_id IS NULL OR c.branch_id = $2::uuid
+                            OR EXISTS (SELECT 1 FROM academics.batches bb WHERE bb.course_id = c.course_id AND bb.branch_id = $2::uuid))
                      GROUP BY c.course_id, c.title, c.code
                      ORDER BY c.title`,
                     [context.tenantId, context.branchId]
@@ -313,29 +318,40 @@ export async function GET(req: NextRequest) {
                             c.course_id,
                             c.title AS course_title,
                             c.code AS course_code,
-                            COUNT(DISTINCT es.enrollment_id) FILTER (WHERE es.status = 'active')::int AS active_enrollments,
-                            COUNT(DISTINCT es.enrollment_id) FILTER (WHERE es.status = 'withdrawn')::int AS withdrawn_enrollments,
-                            COALESCE(SUM(ii.amount) FILTER (WHERE i.status <> 'void'), 0)::text AS billed_amount,
-                            COALESCE(SUM(
-                                CASE WHEN i.status <> 'void' AND i.total_amount > 0
-                                     THEN ROUND(ii.amount * (i.paid_amount / i.total_amount), 2)
-                                     ELSE 0 END
-                            ), 0)::text AS collected_amount,
-                            COALESCE(SUM(
-                                CASE WHEN i.status <> 'void' AND i.total_amount > 0
-                                     THEN ROUND(ii.amount * (i.balance_amount / i.total_amount), 2)
-                                     ELSE 0 END
-                            ), 0)::text AS outstanding_amount
+                            COALESCE(n.active_enrollments, 0)::int AS active_enrollments,
+                            COALESCE(n.withdrawn_enrollments, 0)::int AS withdrawn_enrollments,
+                            COALESCE(m.billed, 0)::text AS billed_amount,
+                            COALESCE(m.collected, 0)::text AS collected_amount,
+                            COALESCE(m.outstanding, 0)::text AS outstanding_amount
                      FROM academics.course_subjects cs
                      JOIN academics.courses c ON c.course_id = cs.course_id
-                     LEFT JOIN academics.enrollment_subjects es ON es.subject_id = cs.subject_id AND es.tenant_id = cs.tenant_id
-                     LEFT JOIN academics.enrollments e ON e.enrollment_id = es.enrollment_id
-                     LEFT JOIN academics.batches b ON b.batch_id = e.batch_id
-                     LEFT JOIN billing.invoice_items ii ON ii.subject_id = cs.subject_id AND ii.tenant_id = cs.tenant_id
-                     LEFT JOIN billing.invoices i ON i.invoice_id = ii.invoice_id
+                     -- Counts and money are worked out separately (one join multiplied the money by the number of
+                     -- enrollments) and, for a branch manager, only for enrollments of their branch (QA B-04)
+                     LEFT JOIN LATERAL (
+                         SELECT COUNT(DISTINCT es.enrollment_id) FILTER (WHERE es.status = 'active') AS active_enrollments,
+                                COUNT(DISTINCT es.enrollment_id) FILTER (WHERE es.status = 'withdrawn') AS withdrawn_enrollments
+                         FROM academics.enrollment_subjects es
+                         JOIN academics.enrollments e ON e.enrollment_id = es.enrollment_id
+                         LEFT JOIN academics.batches b ON b.batch_id = e.batch_id
+                         LEFT JOIN academics.students s ON s.student_id = e.student_id
+                         WHERE es.subject_id = cs.subject_id AND es.tenant_id = cs.tenant_id
+                           AND ($2::uuid IS NULL OR b.branch_id = $2::uuid OR (b.branch_id IS NULL AND s.branch_id = $2::uuid))
+                     ) n ON TRUE
+                     LEFT JOIN LATERAL (
+                         SELECT SUM(ii.amount) AS billed,
+                                SUM(CASE WHEN i.total_amount > 0 THEN ROUND(ii.amount * (i.paid_amount / i.total_amount), 2) ELSE 0 END) AS collected,
+                                SUM(CASE WHEN i.total_amount > 0 THEN ROUND(ii.amount * (i.balance_amount / i.total_amount), 2) ELSE 0 END) AS outstanding
+                         FROM billing.invoice_items ii
+                         JOIN billing.invoices i ON i.invoice_id = ii.invoice_id AND i.status <> 'void'
+                         LEFT JOIN academics.enrollments e ON e.enrollment_id = i.enrollment_id
+                         LEFT JOIN academics.batches b ON b.batch_id = e.batch_id
+                         LEFT JOIN academics.students s ON s.student_id = i.student_id
+                         WHERE ii.subject_id = cs.subject_id AND ii.tenant_id = cs.tenant_id
+                           AND ($2::uuid IS NULL OR b.branch_id = $2::uuid OR (b.branch_id IS NULL AND s.branch_id = $2::uuid))
+                     ) m ON TRUE
                      WHERE cs.tenant_id = $1
-                       AND ($2::uuid IS NULL OR c.branch_id IS NULL OR c.branch_id = $2::uuid OR b.branch_id = $2::uuid)
-                     GROUP BY cs.subject_id, cs.name, cs.fee_amount, c.course_id, c.title, c.code
+                       AND ($2::uuid IS NULL OR c.branch_id IS NULL OR c.branch_id = $2::uuid
+                            OR EXISTS (SELECT 1 FROM academics.batches bb WHERE bb.course_id = c.course_id AND bb.branch_id = $2::uuid))
                      ORDER BY c.title, cs.sort_order, cs.name`,
                     [context.tenantId, context.branchId]
                 );

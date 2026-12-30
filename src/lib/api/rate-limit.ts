@@ -20,6 +20,12 @@ export function hit(key: string, max: number, windowMs: number): number {
     return bucket.count > max ? Math.ceil((bucket.resetAt - now) / 1000) : 0;
 }
 
+/** Gives back one counted attempt for `key` (e.g. a sign-in that succeeded), without resetting the window. */
+export function release(key: string) {
+    const bucket = buckets.get(key);
+    if (bucket && bucket.count > 0) bucket.count -= 1;
+}
+
 /** Clears the counter for `key` (e.g. after a successful sign-in). */
 export function clear(key: string) {
     buckets.delete(key);

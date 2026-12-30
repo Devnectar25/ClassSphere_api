@@ -2,7 +2,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { hashPassword, signResetChallenge } from '@/lib/auth';
 import { createProblemDetailsResponse } from '@/lib/api/problem-details';
-import { findUser } from '@/lib/api/session';
+import { accountLabel, findUsers } from '@/lib/api/session';
 import { clientIp, hit, tooMany } from '@/lib/api/rate-limit';
 import { isEmailConfigured, sendMail } from '@/lib/mailer';
 
@@ -43,11 +43,16 @@ export async function POST(req: NextRequest) {
         if (wait) return tooMany(wait, correlationId, req.nextUrl.pathname);
 
         const otp = String(randomInt(100000, 1000000));
-        const user = await findUser(identifier, null);
-        const deliverable = Boolean(user && user.isActive && !user.isSuspended);
+        // One email can have a sign-in per academy and portal (045_account_contexts). The code goes to one email address
+        // (the oldest account's) and covers only the sign-ins of that address; the person picks which one to reset.
+        const active = (await findUsers(identifier)).filter(u => u.isActive && !u.isSuspended);
+        const first = active.find(u => u.email) ?? active[0];
+        const group = !first ? [] : first.email ? active.filter(u => u.email?.toLowerCase() === first.email!.toLowerCase()) : [first];
+        const user = group[0];
+        const deliverable = Boolean(user);
         // Unknown or inactive accounts get an identical-looking challenge that can never be completed
-        const resetToken = deliverable && user
-            ? signResetChallenge(user.userId, otp, OTP_TTL_SECONDS, user.passwordHash)
+        const resetToken = user
+            ? signResetChallenge(user.userId, otp, OTP_TTL_SECONDS, user.passwordHash, group.slice(1).map(u => ({ userId: u.userId, passwordHash: u.passwordHash })))
             : signResetChallenge(randomUUID(), String(randomInt(100000, 1000000)), OTP_TTL_SECONDS, UNKNOWN_ACCOUNT_HASH);
 
         // The code goes only to the account's own email address. It is never part of this response: whoever can read
@@ -57,7 +62,12 @@ export async function POST(req: NextRequest) {
                 to: user.email,
                 subject: 'Your ClassSphere password reset code',
                 text: [`Your password reset code is ${otp}.`, '', `It expires in ${OTP_TTL_SECONDS / 60} minutes.`,
-                    'If you did not ask to reset your password, ignore this email: your password stays the same.'].join('\n'),
+                    ...(group.length > 1
+                        ? ['', 'This email has a separate sign-in for each of these, each with its own password:',
+                            ...group.map(u => `  - ${accountLabel(u)}`),
+                            'After entering the code you choose which one to reset. The others keep their passwords.']
+                        : []),
+                    '', 'If you did not ask to reset your password, ignore this email: your password stays the same.'].join('\n'),
             }).catch(err => console.error(`[${correlationId}] reset email failed`, err));
         }
 
@@ -68,7 +78,9 @@ export async function POST(req: NextRequest) {
                 expiresInSeconds: OTP_TTL_SECONDS,
                 maskedTarget: identifier,
                 // The same words whether or not the account exists, has an email, or the email could be sent
-                message: 'If an account with an email address matches, a 6-digit code has been sent to that email. Accounts with only a mobile number: ask your academy administrator to reset your password.',
+                message: identifier.includes('@')
+                    ? 'If an account with this email address exists, a 6-digit code has been sent to it. Check your inbox (and spam folder).'
+                    : 'If an account has this mobile number, a 6-digit code has been sent to the email address on that account (codes are not sent by SMS). Check that inbox. An account without an email address: ask your academy administrator to reset your password.',
                 ...(deliverable && DEMO_OTP ? { demoOtp: otp } : {}),
             },
             correlationId,

@@ -219,3 +219,30 @@ test('notices: content, status / priority / audience lists, send time, expiry, v
     await refused(edit({ scheduledAt: past, expiresAt: inHours(-3) }), 400, 'Expiry must be in the future.');
     await refused(edit({ scheduledAt: past, targetAudience: 'everyone' }), 400, 'Audience must be one of');
 });
+
+test('notices: a branch manager changes their branch\'s notices, not the owner\'s academy-wide ones (QA-A-09)', async () => {
+    const base = { title: 'Annual Recital', content: 'All families are invited', noticeType: 'notice', status: 'published', priority: 'normal', targetAudience: 'all' };
+    const academyWide = (await must(call('notices', 'POST', ADMIN(), { body: base }))).noticeId as string;
+    const [row] = await query<{ branch_id: string | null }>(`SELECT branch_id FROM engagement.notices WHERE notice_id = $1`, [academyWide]);
+    assert.equal(row.branch_id, null);
+    const manager = await user('BranchManager', north);
+    await refused(call('notices', 'PUT', manager, { body: { ...base, noticeId: academyWide, title: 'Hacked' } }), 403, 'Only an academy administrator');
+    await refused(call('notices', 'DELETE', manager, { search: `?noticeId=${academyWide}` }), 403, 'Only an academy administrator');
+    const [kept] = await query<{ title: string }>(`SELECT title FROM engagement.notices WHERE notice_id = $1`, [academyWide]);
+    assert.equal(kept.title, 'Annual Recital');
+    // Their own branch notice stays theirs to edit and delete
+    const own = (await must(call('notices', 'POST', manager, { body: { ...base, title: 'North Recital' } }))).noticeId as string;
+    await must(call('notices', 'PUT', manager, { body: { ...base, noticeId: own, title: 'North Recital (moved)' } }));
+    await must(call('notices', 'DELETE', manager, { search: `?noticeId=${own}` }));
+});
+
+test('student attendance: not for days before the learner joined the batch (B-13)', async () => {
+    const [c] = await query<{ course_id: string }>(`INSERT INTO academics.courses (tenant_id, title, code, category, tuition_amount, duration_months, branch_id) VALUES ($1, 'Joined', 'JND', 'T', 1000, 12, $2) RETURNING course_id`, [tenantId, north]);
+    const [b] = await query<{ batch_id: string }>(`INSERT INTO academics.batches (tenant_id, course_id, branch_id, name, start_date) VALUES ($1, $2, $3, 'Joined-B', CURRENT_DATE - 30) RETURNING batch_id`, [tenantId, c.course_id, north]);
+    const s = await callFn<{ studentId: string }>('academics.fn_student_create', tenantId, 'Neel', 'Test', `neel${++n}@t.test`, null, '2012-01-01', null, null, null, b.batch_id, north, admin);
+    await query(`UPDATE academics.enrollments SET enrolled_at = $2 WHERE student_id = $1`, [s.studentId, `${dayOffset(-3)}T06:00:00Z`]);
+    const mark = (date: string) => call('attendance', 'POST', ADMIN(), { body: { batchId: b.batch_id, sessionDate: date, records: [{ studentId: s.studentId, status: 'present' }] } });
+    await refused(mark(dayOffset(-5)), 400, `Neel Test joined this batch on ${dayOffset(-3)}`);
+    await must(mark(dayOffset(-3)));
+    await must(mark(today()));
+});

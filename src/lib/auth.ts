@@ -168,6 +168,11 @@ export interface ResetChallengeClaims {
     otpHash: string;
     /** Fingerprint of the password hash at issue time: once the password changes, the challenge is spent (single use). */
     pv: string;
+    /**
+     * Every sign-in of the email the code was sent to (045_account_contexts: one per academy and portal), each with its
+     * own fingerprint. The person picks which one to reset; resetting one never changes the others. Absent in older tokens.
+     */
+    accounts?: { sub: string; pv: string }[];
     exp: number;
 }
 
@@ -180,19 +185,20 @@ export function hashOtp(userId: string, otp: string) {
     return createHmac('sha256', secret()).update(`otp:${userId}:${otp}`).digest('base64url');
 }
 
-export function signResetChallenge(userId: string, otp: string, ttlSeconds = 300, passwordHash = '') {
+export function signResetChallenge(userId: string, otp: string, ttlSeconds = 300, passwordHash = '', others: { userId: string; passwordHash: string }[] = []) {
     const claims: ResetChallengeClaims = {
         purpose: 'password_reset',
         sub: userId,
         otpHash: hashOtp(userId, otp),
         pv: passwordVersion(passwordHash),
+        ...(others.length > 0 ? { accounts: [{ sub: userId, pv: passwordVersion(passwordHash) }, ...others.map(o => ({ sub: o.userId, pv: passwordVersion(o.passwordHash) }))] } : {}),
         exp: Math.floor(Date.now() / 1000) + ttlSeconds,
     };
     const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
     return `${payload}.${sign(payload)}`;
 }
 
-export function verifyResetChallenge(token: string, otp: string): { valid: true; userId: string; pv: string } | { valid: false; reason: 'invalid' | 'expired' | 'wrong_otp' } {
+export function verifyResetChallenge(token: string, otp: string): { valid: true; userId: string; pv: string; accounts: { userId: string; pv: string }[] } | { valid: false; reason: 'invalid' | 'expired' | 'wrong_otp' } {
     const [payload, signature] = token.split('.');
     if (!payload || !signature) return { valid: false, reason: 'invalid' };
     const expected = Buffer.from(sign(payload));
@@ -211,5 +217,8 @@ export function verifyResetChallenge(token: string, otp: string): { valid: true;
     if (expectedOtp.length !== actualOtp.length || !timingSafeEqual(expectedOtp, actualOtp)) {
         return { valid: false, reason: 'wrong_otp' };
     }
-    return { valid: true, userId: claims.sub, pv: claims.pv ?? '' };
+    const accounts = Array.isArray(claims.accounts) && claims.accounts.length > 0
+        ? claims.accounts.filter(a => a && typeof a.sub === 'string').map(a => ({ userId: a.sub, pv: String(a.pv ?? '') }))
+        : [{ userId: claims.sub, pv: claims.pv ?? '' }];
+    return { valid: true, userId: claims.sub, pv: claims.pv ?? '', accounts };
 }

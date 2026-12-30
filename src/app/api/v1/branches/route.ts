@@ -1,10 +1,11 @@
 import { NextRequest } from 'next/server';
-import { callFn, query } from '@/lib/db/db';
+import { callFn, query, withTransaction } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { branchIdsInScope } from '@/lib/api/scope';
 import * as v from '@/lib/api/validate';
 import { emitNotification } from '@/lib/notifications/service';
+import { writeAudit } from '@/lib/billing/credit-ledger';
 
 /** Validated branch fields shared by create and update. */
 async function readBranch(tenantId: string, body: Record<string, unknown>, branchId: string | null) {
@@ -90,6 +91,15 @@ export async function syncBranchManager(
     }
 
     if (resolvedUserId) {
+        // The branch's active manager is not unlinked as a side effect: a Branch Manager without a branch would see every
+        // branch. The owner moves or deactivates them first, on purpose (QA-A-02 / QA-A-13).
+        const [sitting] = await query<{ full_name: string }>(
+            `SELECT u.full_name FROM tenant.memberships m JOIN identity_app.users u ON u.user_id = m.user_id
+             WHERE m.tenant_id = $1 AND m.branch_id = $2 AND m.role = 'BranchManager' AND m.is_active AND m.user_id <> $3 LIMIT 1`,
+            [tenantId, branchId, resolvedUserId]);
+        if (sitting) {
+            v.invalid(`${sitting.full_name} is still the Branch Manager of this branch. Make them head of another branch, or deactivate them in Instructors & Roles, before choosing a new manager.`);
+        }
         // Ensure role = 'BranchManager' and branch_id = branchId in tenant.memberships
         const [existing] = await query<{ membership_id: string; role: string }>(
             `SELECT membership_id, role FROM tenant.memberships WHERE tenant_id = $1 AND user_id = $2 AND role = 'BranchManager'`,
@@ -123,11 +133,10 @@ export async function syncBranchManager(
             }
         }
 
-        // Unlink any other user who was previously BranchManager for this branch
+        // A manager heads one branch: the branch they left no longer names them (and is not "healed" back to them) (QA-A-13)
         await query(
-            `UPDATE tenant.memberships SET branch_id = NULL
-             WHERE tenant_id = $1 AND branch_id = $2 AND role = 'BranchManager' AND user_id <> $3`,
-            [tenantId, branchId, resolvedUserId]
+            `UPDATE tenant.branches SET head_user_id = NULL, head_name = NULL WHERE tenant_id = $1 AND head_user_id = $2 AND branch_id <> $3`,
+            [tenantId, resolvedUserId, branchId]
         );
     }
 
@@ -157,17 +166,18 @@ export async function GET(req: NextRequest) {
             head_user_id: string | null;
             head_name: string | null;
         }>(
+            // The head is an active Branch Manager of this branch: a manager who moved to another branch or was deactivated
+            // is not shown any more; a typed name with no user stays a plain label (QA-A-13)
             `SELECT b.branch_id, b.name, b.code, b.address, b.phone, b.is_primary, b.is_active,
-                    COALESCE(bm.user_id, b.head_user_id) AS head_user_id,
-                    COALESCE(bm.full_name, u.full_name, b.head_name) AS head_name
+                    bm.user_id AS head_user_id,
+                    COALESCE(bm.full_name, CASE WHEN b.head_user_id IS NULL THEN b.head_name END) AS head_name
              FROM tenant.branches b
-             LEFT JOIN identity_app.users u ON u.user_id = b.head_user_id
              LEFT JOIN LATERAL (
                  SELECT m.user_id, mu.full_name
                  FROM tenant.memberships m
                  JOIN identity_app.users mu ON mu.user_id = m.user_id
                  WHERE m.tenant_id = b.tenant_id AND m.branch_id = b.branch_id AND m.role = 'BranchManager' AND m.is_active = true
-                 ORDER BY m.created_at DESC
+                 ORDER BY (m.user_id = b.head_user_id) DESC NULLS LAST, m.created_at DESC
                  LIMIT 1
              ) bm ON true
              WHERE b.tenant_id = $1 AND b.is_active = true
@@ -315,12 +325,56 @@ export async function DELETE(req: NextRequest) {
         if (!branchId) {
             return problem(context, req, 400, 'Validation Error', 'Branch ID is required.');
         }
+        const id = v.uuid(branchId, 'Branch ID') as string;
+        const [branch] = await query<{ is_primary: boolean }>(`SELECT is_primary FROM tenant.branches WHERE branch_id = $1 AND tenant_id = $2`, [id, context.tenantId]);
+        if (!branch) return problem(context, req, 404, 'Not Found', 'Branch not found.');
 
-        const result = await callFn('tenant.fn_branch_delete',
-            context.tenantId,
-            branchId,
-            context.actorId
-        );
+        // Deleting the branch would move its manager and staff into the primary branch, with access to all of its learners
+        // and money. Active staff are moved or deactivated first, on purpose (QA-A-02). Deactivated accounts keep no access;
+        // they move to the primary branch with the branch's records and stay deactivated.
+        if (!branch.is_primary) {
+            const staff = await query<{ full_name: string; role: string }>(
+                `SELECT u.full_name, m.role FROM tenant.memberships m JOIN identity_app.users u ON u.user_id = m.user_id
+                 WHERE m.tenant_id = $1 AND m.branch_id = $2 AND m.is_active AND m.role NOT IN ('TenantAdmin', 'Guardian')
+                 ORDER BY m.role, u.full_name`, [context.tenantId, id]);
+            if (staff.length > 0) {
+                const label = (role: string) => role === 'BranchManager' ? 'Branch Manager' : role;
+                const names = staff.map(s => `${s.full_name} (${label(s.role)})`);
+                const list = names.length > 5 ? `${names.slice(0, 5).join(', ')} and ${names.length - 5} more` : names.join(', ');
+                const how = staff.some(s => s.role === 'BranchManager')
+                    ? 'Make the Branch Manager head of another branch (Branches → Edit), move or deactivate the others in Instructors & Roles'
+                    : 'Move or deactivate them in Instructors & Roles';
+                return problem(context, req, 409, 'Conflict',
+                    `This branch still has active staff: ${list}. Deleting it would give them access to the primary branch. ${how}, then delete the branch.`);
+            }
+        }
+
+        const result = await withTransaction(async tx => {
+            // A program of this branch stays a program of one branch (the one that receives its batches), not academy-wide (QA-A-02)
+            if (!branch.is_primary) {
+                await tx.query(
+                    `UPDATE academics.courses SET branch_id = (
+                         SELECT branch_id FROM tenant.branches WHERE tenant_id = $1 AND branch_id <> $2 ORDER BY is_primary DESC, created_at ASC LIMIT 1)
+                     WHERE tenant_id = $1 AND branch_id = $2`, [context.tenantId, id]);
+            }
+            // A deactivated Branch Manager of this branch would move to the primary branch with it, and reactivating them
+            // would make them manager of the primary branch (QA-A-21). They become deactivated Staff instead: Staff see only
+            // the batches assigned to them, so reactivating grants nothing until the owner chooses their role and branch again.
+            if (!branch.is_primary) {
+                const demoted = await tx.query<{ membership_id: string; user_id: string }>(
+                    `UPDATE tenant.memberships SET role = 'Staff'
+                     WHERE tenant_id = $1 AND branch_id = $2 AND role = 'BranchManager' AND NOT is_active
+                     RETURNING membership_id, user_id`, [context.tenantId, id]);
+                for (const m of demoted) {
+                    await writeAudit(tx, {
+                        tenantId: context.tenantId, actorId: context.actorId, action: 'staff.role_changed', entityType: 'membership', entityId: m.membership_id,
+                        details: { from: 'BranchManager', to: 'Staff', reason: 'branch deleted while the manager was deactivated', branchId: id },
+                    });
+                }
+            }
+            const [row] = await tx.query<{ result: unknown }>(`SELECT tenant.fn_branch_delete($1, $2, $3) AS result`, [context.tenantId, id, context.actorId]);
+            return row?.result;
+        });
         return ok(context, result);
     } catch (err) {
         return fail(err, context, req);

@@ -360,8 +360,17 @@ test('Self-service academy sign-up', async (t) => {
         assert.notEqual(second.slug, academy.slug);
     });
 
-    await t.test('an email that already has a sign-in is refused', async () => {
-        await assert.rejects(register(email.toUpperCase()), (err: { code?: string }) => err.code === '23505');
+    await t.test('the same email can sign up another academy: a separate owner account, the first one unchanged (045_account_contexts)', async () => {
+        const [first] = await query<{ password_hash: string }>(`SELECT password_hash FROM identity_app.users WHERE user_id = $1`, [academy.adminUserId]);
+        const another = await register(email.toUpperCase());
+        createdTenants.push(another.tenantId);
+        assert.notEqual(another.adminUserId, academy.adminUserId);
+        const [after] = await query<{ password_hash: string }>(`SELECT password_hash FROM identity_app.users WHERE user_id = $1`, [academy.adminUserId]);
+        assert.equal(after.password_hash, first.password_hash);
+        const owners = await query<{ account_tenant_id: string }>(`SELECT account_tenant_id FROM identity_app.users WHERE lower(email) = $1 ORDER BY created_at`, [email]);
+        assert.deepEqual(owners.map(o => o.account_tenant_id), [academy.tenantId, another.tenantId]);
+        // A mobile number already used still refuses a sign-up
+        await assert.rejects(register(`third.${suffix}@signup.example.com`, '+91 98400 00000'), (err: { code?: string }) => err.code === '23505');
     });
 });
 

@@ -8,6 +8,8 @@ import { requireGuardianInScope, staffScope, studentIdsInScope, studentIdsVisibl
 import { scheduledTests } from '@/lib/portal-tests';
 import { academyManagerIds, emitNotification } from '@/lib/notifications/service';
 import { academyToday } from '@/lib/billing/course-period';
+import { writeAudit } from '@/lib/billing/credit-ledger';
+import { otherParentAcademies, wardProfiles, wardRefunds, wardSessions } from '@/lib/portal-extras';
 
 type WardActivities = Record<'teams' | 'events' | 'memberships' | 'assessments' | 'equipment', unknown[]>;
 const EMPTY_ACTIVITIES: WardActivities = { teams: [], events: [], memberships: [], assessments: [], equipment: [] };
@@ -31,15 +33,17 @@ async function wardActivities(tenantId: string, wardIds: string[]) {
              LEFT JOIN identity_app.users u ON u.user_id = t.coach_user_id
              WHERE t.tenant_id = $1 AND tm.student_id = ANY($2::uuid[]) AND t.is_active ORDER BY t.name`, [tenantId, wardIds]),
         query<{ student_id: string; event_id: string; kind: string; title: string; event_date: string; start_time: string | null; venue: string | null;
-                status: string; opponent: string | null; our_score: string | null; opponent_score: string | null; result: string | null; my_result: string | null; winner: string | null; team_name: string | null; home_away: string | null }>(
+                status: string; opponent: string | null; our_score: string | null; opponent_score: string | null; result: string | null; my_result: string | null; winner: string | null; team_name: string | null; home_away: string | null; entry_status: string }>(
             `SELECT DISTINCT ON (x.student_id, e.event_id) x.student_id, e.event_id, e.kind, e.title, e.event_date::text, to_char(e.start_time, 'HH24:MI') AS start_time,
                     e.venue, e.status, e.opponent, e.our_score, e.opponent_score, e.result, x.my_result,
-                    to_jsonb(e) ->> 'winner' AS winner, COALESCE(tm_team.name, to_jsonb(e) ->> 'team_name') AS team_name, e.home_away
+                    to_jsonb(e) ->> 'winner' AS winner, COALESCE(tm_team.name, to_jsonb(e) ->> 'team_name') AS team_name, e.home_away, x.entry_status
              FROM activities.events e
              LEFT JOIN activities.teams tm_team ON tm_team.team_id = e.team_id
-             JOIN (SELECT ep.event_id, ep.student_id, ep.result AS my_result FROM activities.event_participants ep
+             JOIN (SELECT ep.event_id, ep.student_id, ep.result AS my_result, COALESCE(to_jsonb(ep) ->> 'entry_status', 'approved') AS entry_status
+                         FROM activities.event_participants ep
+                         WHERE COALESCE(to_jsonb(ep) ->> 'entry_status', 'approved') NOT IN ('rejected', 'cancelled')
                    UNION ALL
-                   SELECT ev.event_id, tm.student_id, NULL FROM activities.events ev JOIN activities.team_members tm ON tm.team_id = ev.team_id) x
+                   SELECT ev.event_id, tm.student_id, NULL, 'approved' FROM activities.events ev JOIN activities.team_members tm ON tm.team_id = ev.team_id) x
                ON x.event_id = e.event_id
              WHERE e.tenant_id = $1 AND x.student_id = ANY($2::uuid[])
                AND e.event_date >= $3::date - 365 AND e.event_date <= $3::date + 90
@@ -54,8 +58,8 @@ async function wardActivities(tenantId: string, wardIds: string[]) {
              FROM activities.memberships m WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) ORDER BY end_date DESC`, [tenantId, wardIds, today]),
         query<{ student_id: string; title: string; kind: string; assessed_on: string; overall_score: string | null; current_level: string | null; result: string; scores: unknown }>(
             `SELECT student_id, title, kind, assessed_on::text, overall_score::text, current_level, result, scores
-             FROM activities.assessments WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) AND kind = 'skill'
-             ORDER BY assessed_on DESC LIMIT 200`, [tenantId, wardIds]),
+             FROM activities.assessments WHERE tenant_id = $1 AND student_id = ANY($2::uuid[])
+             ORDER BY assessed_on DESC LIMIT 200`, [tenantId, wardIds]), // every kind: grade exams and practice reviews too (QA BUG-C01)
         query<{ student_id: string; name: string; quantity: number; issued_on: string; due_on: string | null }>(
             `SELECT x.student_id, i.name, x.quantity, x.issued_on::text, x.due_on::text
              FROM activities.inventory_issues x JOIN activities.inventory_items i ON i.item_id = x.item_id
@@ -65,10 +69,10 @@ async function wardActivities(tenantId: string, wardIds: string[]) {
     for (const r of events.sort((a, b) => a.event_date.localeCompare(b.event_date))) get(r.student_id).events.push({
         eventId: r.event_id, kind: r.kind, title: r.title, date: r.event_date, startTime: r.start_time, venue: r.venue, status: r.status,
         opponent: r.opponent, score: r.our_score && r.opponent_score ? `${r.our_score} – ${r.opponent_score}` : null, result: r.result, myResult: r.my_result, winner: r.winner,
-        teamName: r.team_name, homeAway: r.home_away,
+        teamName: r.team_name, homeAway: r.home_away, entryStatus: r.entry_status,
     });
     for (const r of memberships) get(r.student_id).memberships.push({ planName: r.plan_name, startDate: r.start_date, endDate: r.end_date, status: r.status, amount: Number(r.amount), daysLeft: r.days_left, paymentStatus: r.payment_status, paymentMethod: r.payment_method });
-    for (const r of assessments) get(r.student_id).assessments.push({ title: r.title, date: r.assessed_on, overallScore: r.overall_score === null ? null : Number(r.overall_score), level: r.current_level, result: r.result, scores: r.scores });
+    for (const r of assessments) get(r.student_id).assessments.push({ kind: r.kind, title: r.title, date: r.assessed_on, overallScore: r.overall_score === null ? null : Number(r.overall_score), level: r.current_level, result: r.result, scores: r.scores });
     for (const r of equipment) get(r.student_id).equipment.push({ name: r.name, quantity: r.quantity, issuedOn: r.issued_on, dueOn: r.due_on });
     return out;
 }
@@ -283,13 +287,15 @@ async function loadHousehold(context: RequestContext, guardianId: string | null)
             if (ward.id && ward.id !== 'demo-ward-1') {
                 try {
                     const breakdown = await getStudentCourseFeeBreakdown(context.tenantId, ward.id);
-                    ward.courses = scope ? breakdown.courses.filter(c => c.batchId && scope.batchIds.includes(c.batchId)) : breakdown.courses;
+                    // Charges with no course (entry fees, rentals, kits) are listed as "Other fees & charges", not as a course
+                    const realCourses = breakdown.courses.filter(c => c.courseId !== 'general-dues');
+                    ward.courses = scope ? realCourses.filter(c => c.batchId && scope.batchIds.includes(c.batchId)) : realCourses;
                     ward.balance = scope ? ward.courses.reduce((t, c) => t + c.balanceAmount, 0) : breakdown.totalBalance;
                     ward.creditBalance = breakdown.creditBalance;
                     ward.enrollmentNumber = breakdown.student.enrollmentNumber;
                     ward.academy = breakdown.academy;
                     // Same receipts as the Finance panel, from the payment records
-                    ward.payments = ward.courses.flatMap(c => c.payments)
+                    ward.payments = (scope ? ward.courses : breakdown.courses).flatMap(c => c.payments)
                         .sort((a, b) => new Date(b.paidAt).getTime() - new Date(a.paidAt).getTime());
                     ward.enrollmentNumber = breakdown.student.enrollmentNumber;
                 } catch (e) {
@@ -485,7 +491,21 @@ export async function GET(req: NextRequest) {
              FROM academics.attendance_records ar JOIN academics.batches b ON b.batch_id = ar.batch_id
              WHERE ar.tenant_id = $1 AND ar.student_id = ANY($2::uuid[]) AND ar.session_date >= $3::date - 366
              ORDER BY ar.session_date, b.name`, [context.tenantId, wardIds, await academyToday({ query }, context.tenantId)]);
+        const portalToday = await academyToday({ query }, context.tenantId);
+        // Classes from the 1st of this month to the end of next month, for the timetable's month view (the other views
+        // show today onwards)
+        const [ty, tm] = portalToday.split('-').map(Number);
+        const sessionDays = Math.round((Date.UTC(ty, tm + 1, 0) - Date.UTC(ty, tm - 1, 1)) / 86400000) + 1;
+        const [profiles, sessions, refunds] = await Promise.all([
+            wardProfiles(context.tenantId, wardIds, portalToday), wardSessions(context.tenantId, wardIds, `${portalToday.slice(0, 8)}01`, sessionDays), wardRefunds(context.tenantId, wardIds)]);
+        const extra = household as unknown as Record<string, unknown>;
+        extra.today = portalToday;
+        extra.otherAcademies = context.actorRole === 'Guardian' ? await otherParentAcademies(context.actorId, context.tenantId) : [];
         for (const ward of household.wards) {
+            const w = ward as unknown as Record<string, unknown>;
+            w.profile = profiles.get(ward.id) ?? null;
+            w.sessions = sessions.get(ward.id) ?? [];
+            w.refunds = refunds.get(ward.id) ?? [];
             (ward as unknown as Record<string, unknown>).attendanceLog = attendanceRows
                 .filter(r => r.student_id === ward.id).map(r => ({ date: r.date.slice(0, 10), batch: r.batch, status: r.status, remarks: r.remarks }));
             (ward as unknown as Record<string, unknown>).activities = activities.get(ward.id) ?? EMPTY_ACTIVITIES;
@@ -666,7 +686,7 @@ export async function POST(req: NextRequest) {
                     });
                 }
                 return ok(context, {
-                    message: `Absence request for ${ward.preferredName} for ${dateLabel} submitted to the coach.`,
+                    message: `Absence request for ${ward.preferredName} for ${dateLabel} sent to the academy.`,
                     requestId: requestGroupId,
                     requests,
                 });
@@ -808,6 +828,72 @@ export async function POST(req: NextRequest) {
                     message: `Advisory consultation with ${result.mentorName} requested for ${body.slotDate}. Topic: "${body.topic}".`,
                     ...result,
                 });
+            }
+            case 'request_profile_update': {
+                // Parents ask; the academy changes the record (protected details are never edited from the portal)
+                const fields = ['name', 'dateOfBirth', 'contact', 'address', 'medical', 'other'];
+                const field = String(body.field ?? '');
+                if (!fields.includes(field)) return problem(context, req, 400, 'Validation Error', `Choose what to correct: ${fields.join(', ')}.`);
+                const details = v.requiredText(body.details, 'Details', { min: 5, max: 1000 });
+                await writeAudit({ query }, { tenantId: context.tenantId, actorId: context.actorId, action: 'portal.profile_update_requested', entityType: 'student', entityId: ward.id, details: { field, details } });
+                await emitNotification({
+                    tenantId: context.tenantId, module: 'students', eventType: 'student.profile_update_requested', priority: 'normal',
+                    title: 'Profile correction requested', message: `${household.guardianName} asks to update ${ward.preferredName}'s ${field === 'dateOfBirth' ? 'date of birth' : field}: "${details.slice(0, 160)}".`,
+                    entityType: 'student', entityId: ward.id, link: `/dashboard/students?focus=${ward.id}`, createdBy: context.actorId,
+                    recipientUserIds: await academyManagerIds(context.tenantId, await studentBranch(context.tenantId, ward.id)),
+                });
+                return ok(context, { message: 'Your request was sent to the academy. They will update the record and you will see it here.' });
+            }
+            case 'payment_query': {
+                const message = v.requiredText(body.message, 'Message', { min: 5, max: 1000 });
+                const invoiceId = v.uuid(body.invoiceId, 'Invoice', { optional: true });
+                let invoiceNumber: string | null = null;
+                if (invoiceId) {
+                    const [inv] = await query<{ invoice_number: string }>(`SELECT invoice_number FROM billing.invoices WHERE tenant_id = $1 AND invoice_id = $2 AND student_id = $3`, [context.tenantId, invoiceId, ward.id]);
+                    if (!inv) return problem(context, req, 404, 'Not Found', 'Invoice not found for this child.');
+                    invoiceNumber = inv.invoice_number;
+                }
+                await writeAudit({ query }, { tenantId: context.tenantId, actorId: context.actorId, action: 'portal.payment_query', entityType: invoiceId ? 'invoice' : 'student', entityId: invoiceId ?? ward.id, details: { message } });
+                await emitNotification({
+                    tenantId: context.tenantId, module: 'payments', eventType: 'payment.query', priority: 'high',
+                    title: 'Fee query from a parent', message: `${household.guardianName} (${ward.preferredName}${invoiceNumber ? `, ${invoiceNumber}` : ''}): "${message.slice(0, 200)}"`,
+                    entityType: invoiceId ? 'invoice' : 'student', entityId: invoiceId ?? ward.id, link: '/dashboard/finance?tab=revenue', createdBy: context.actorId,
+                    branchId: await studentBranch(context.tenantId, ward.id),
+                });
+                return ok(context, { message: 'Your query was sent to the academy\'s accounts team.' });
+            }
+            case 'cancel_request': {
+                // A request the academy has not decided yet can be withdrawn by the parent
+                if (body.kind === 'advisory') {
+                    const id = v.uuid(body.requestId, 'Request') as string;
+                    const [row] = await query<{ booking_id: string }>(
+                        `UPDATE engagement.advisory_bookings SET status = 'cancelled' WHERE tenant_id = $1 AND booking_id = $2 AND student_id = $3 AND status = 'requested' RETURNING booking_id`,
+                        [context.tenantId, id, ward.id]);
+                    if (!row) return problem(context, req, 409, 'Conflict', 'Only a meeting request that is still waiting can be cancelled.');
+                    await writeAudit({ query }, { tenantId: context.tenantId, actorId: context.actorId, action: 'portal.advisory_cancelled', entityType: 'advisory_booking', entityId: id, details: {} });
+                    return ok(context, { cancelled: true, message: 'Meeting request cancelled.' });
+                }
+                if (body.kind === 'absence') {
+                    const id = v.uuid(body.requestId, 'Request') as string;
+                    const removed = await withTransaction(async tx => {
+                        const rows = await tx.query<{ absence_date: string; status: string }>(
+                            `SELECT absence_date::text, status FROM academics.absence_requests WHERE tenant_id = $1 AND request_group_id = $2 AND student_id = $3 FOR UPDATE`,
+                            [context.tenantId, id, ward.id]);
+                        if (rows.length === 0) throw Object.assign(new Error('Request not found.'), { status: 404 });
+                        if (rows.some(r => r.status !== 'submitted')) throw Object.assign(new Error('The academy has already answered this request, so it can no longer be withdrawn.'), { status: 409 });
+                        await tx.query(`DELETE FROM academics.absence_requests WHERE tenant_id = $1 AND request_group_id = $2 AND student_id = $3 AND status = 'submitted'`, [context.tenantId, id, ward.id]);
+                        await writeAudit(tx, { tenantId: context.tenantId, actorId: context.actorId, action: 'portal.absence_withdrawn', entityType: 'student', entityId: ward.id, details: { requestGroupId: id, dates: rows.map(r => r.absence_date) } });
+                        return rows.length;
+                    });
+                    await emitNotification({
+                        tenantId: context.tenantId, module: 'attendance', eventType: 'absence.withdrawn',
+                        title: 'Absence request withdrawn', message: `${household.guardianName} withdrew the absence request for ${ward.preferredName} (${removed} day${removed === 1 ? '' : 's'}).`,
+                        entityType: 'student', entityId: ward.id, link: '/dashboard/advisory-requests', createdBy: context.actorId,
+                        branchId: await studentBranch(context.tenantId, ward.id),
+                    });
+                    return ok(context, { cancelled: true, message: 'Absence request withdrawn.' });
+                }
+                return problem(context, req, 400, 'Validation Error', 'kind must be absence or advisory.');
             }
             default:
                 return problem(context, req, 400, 'Validation Error', `Unrecognized action '${action}'.`);

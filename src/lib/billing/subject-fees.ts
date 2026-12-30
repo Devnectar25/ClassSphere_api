@@ -169,8 +169,11 @@ export async function recordSubjectInvoiceItems(
 
     // If there are additional Fee Heads (e.g. Admission Fee, Study Material Fee), split invoiceMinor between tuition and each head
     if (additionalHeads.length > 0) {
+        // Each extra head takes its share of the whole enrollment fee, the rest is tuition. Without subjects the subject
+        // total is 0, so dividing by subjects + heads gave the extra head the whole installment and no tuition line (QA B-05).
+        // A discount therefore comes off the tuition; the heads are capped at the installment.
         const grossMinor = totalSubjectMinor + totalAdditionalMinor;
-        const denom = grossMinor > 0 ? grossMinor : (totalEnrollmentFee > 0 ? toMinor(totalEnrollmentFee) : invoiceMinor);
+        const denom = totalEnrollmentFee > 0 ? Math.max(toMinor(totalEnrollmentFee), totalAdditionalMinor) : (grossMinor > 0 ? grossMinor : invoiceMinor);
         let remainingMinor = invoiceMinor;
 
         const headAmounts: Array<{ head: PlanAdditionalFeeHead; minor: number }> = [];

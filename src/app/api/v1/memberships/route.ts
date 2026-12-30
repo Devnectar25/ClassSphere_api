@@ -1,3 +1,4 @@
+import { requireModuleInAcademy } from '@/lib/activities/academy-type';
 import { NextRequest } from 'next/server';
 import { notifyGuardians } from '@/lib/notifications/service';
 import { notifyMembership } from '@/lib/notifications/activity';
@@ -28,6 +29,7 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'students.read');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'memberships');
         const rows = await callFn<Array<{ studentId: string }>>('activities.fn_membership_list', context.tenantId, context.branchId);
         const students = await studentIdsInScope(context);
         return ok(context, students ? rows.filter(r => students.has(r.studentId)) : rows);
@@ -40,6 +42,7 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'memberships');
         const body = await readObject(req);
         if (!body?.studentId) return problem(context, req, 400, 'Validation Error', 'Select a member.');
         if (testPaymentInProduction(body)) return problem(context, req, 400, 'Validation Error', TEST_REFUSED);
@@ -62,6 +65,7 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'memberships');
         const body = await readObject(req);
         const { membershipId, action, months } = body;
         if (action === 'update') {

@@ -74,7 +74,10 @@ export async function POST(req: NextRequest) {
                 const detail = transferId ? await getTransferDetail({ query }, tenantId, transferId, branchId) : null;
                 if (!detail && !body.enrollmentId) return problem(context, req, 400, 'Validation Error', 'transferId or enrollmentId is required.');
                 const enrollment = detail?.to ?? await getEnrollment({ query }, tenantId, String(body.enrollmentId));
-                const fee = await getCourseFee({ query }, tenantId, enrollment, input.templatePlanId);
+                if (!detail && branchId && enrollment.branchId !== branchId) throw billingError('forbidden', 'This enrollment belongs to another branch.');
+                // Same calculation as create_fee_plan: only the chosen template, checked against the learner's branch (QA B-01)
+                const { courseFee, discount, netFee } = await getCourseFee({ query }, tenantId, enrollment, input.templatePlanId);
+                const fee = { courseFee, discount, netFee };
                 const period = await getEnrollmentPeriod({ query }, tenantId, enrollment.enrollmentId);
                 input.firstDueDate ??= period.firstDueDate;
                 return ok(context, {

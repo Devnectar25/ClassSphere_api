@@ -83,6 +83,45 @@ export async function assertInstructorFitsBatch(db: Tx | { query: typeof query }
     return member;
 }
 
+const WEEKDAYS = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+/**
+ * One instructor teaches one batch at a time: refuses (409) when these weekly sessions overlap a session of another open
+ * batch of the same instructor whose dates overlap (QA-A-05). `batchId` is the batch itself (left out of the check).
+ */
+export async function assertInstructorFree(db: Tx | { query: typeof query }, tenantId: string, userId: string,
+    schedules: Array<{ weekday: number; startTime: string; endTime: string }>, batchId: string | null,
+    dates: { startDate: string | null; endDate: string | null } = { startDate: null, endDate: null }) {
+    for (const s of schedules) {
+        const [clash] = await db.query<{ name: string; full_name: string; start_time: string; end_time: string }>(
+            `SELECT b.name, u.full_name, to_char(bs.start_time, 'HH24:MI') AS start_time, to_char(bs.end_time, 'HH24:MI') AS end_time
+             FROM academics.batches b
+             JOIN academics.batch_schedules bs ON bs.batch_id = b.batch_id
+             JOIN identity_app.users u ON u.user_id = b.instructor_user_id
+             WHERE b.tenant_id = $1 AND b.instructor_user_id::text = $2 AND ${OPEN_BATCH} AND ($3::uuid IS NULL OR b.batch_id <> $3::uuid)
+               AND bs.weekday = $4 AND bs.start_time < $6::time AND bs.end_time > $5::time
+               AND ($7::date IS NULL OR b.end_date IS NULL OR b.end_date >= $7::date)
+               AND ($8::date IS NULL OR b.start_date IS NULL OR b.start_date <= $8::date)
+             LIMIT 1`,
+            [tenantId, userId, batchId, s.weekday, s.startTime, s.endTime, dates.startDate, dates.endDate]);
+        if (clash) {
+            throw Object.assign(new Error(
+                `${clash.full_name} already teaches "${clash.name}" on ${WEEKDAYS[s.weekday] ?? 'that day'} ${clash.start_time}-${clash.end_time}, at the same time. Choose another instructor or time.`),
+                { code: '23505' });
+        }
+    }
+}
+
+/** Weekly sessions and dates of a saved batch, for assertInstructorFree. */
+async function batchTimes(db: Tx, tenantId: string, batchId: string) {
+    const schedules = await db.query<{ weekday: number; startTime: string; endTime: string }>(
+        `SELECT weekday, to_char(start_time, 'HH24:MI') AS "startTime", to_char(end_time, 'HH24:MI') AS "endTime"
+         FROM academics.batch_schedules WHERE tenant_id = $1 AND batch_id::text = $2`, [tenantId, batchId]);
+    const [dates] = await db.query<{ startDate: string | null; endDate: string | null }>(
+        `SELECT start_date::text AS "startDate", end_date::text AS "endDate" FROM academics.batches WHERE tenant_id = $1 AND batch_id::text = $2`, [tenantId, batchId]);
+    return { schedules, dates: dates ?? { startDate: null, endDate: null } };
+}
+
 /** Throws a 400 explaining why this person cannot teach this batch; returns quietly when they can. */
 export async function assertInstructorFits(db: Tx | { query: typeof query }, tenantId: string, userId: string, batchId: string) {
     const batch = await batchRow(db, tenantId, batchId);
@@ -167,12 +206,15 @@ async function syncMembershipBatch(tx: Tx, tenantId: string, userId: string, bat
 export async function setBatchInstructorTx(tx: Tx, tenantId: string, batchId: string, userId: string | null, actorId: string) {
     const batch = await batchRow(tx, tenantId, batchId);
     if (!batch) invalid('Batch not found.');
-    if (userId) {
-        if (['completed', 'cancelled'].includes(batch.status)) invalid(`"${batch.name}" is ${batch.status}; its instructor can no longer be changed.`);
-        await assertInstructorFits(tx, tenantId, userId, batchId);
-    }
     const previous = batch.instructor_user_id;
     if (previous === userId) return { previous, changed: false, batch };
+    // Who taught a closed batch stays on record: it is neither changed nor removed (QA-A-20)
+    if (['completed', 'cancelled'].includes(batch.status)) invalid(`"${batch.name}" is ${batch.status}; its instructor can no longer be changed.`);
+    if (userId) {
+        await assertInstructorFits(tx, tenantId, userId, batchId);
+        const times = await batchTimes(tx, tenantId, batch.batch_id);
+        await assertInstructorFree(tx, tenantId, userId, times.schedules, batch.batch_id, times.dates);
+    }
 
     await tx.query(`UPDATE academics.batches SET instructor_user_id = $3 WHERE tenant_id = $1 AND batch_id = $2`, [tenantId, batch.batch_id, userId]);
     if (previous) await syncMembershipBatch(tx, tenantId, previous, batch.batch_id, false);
@@ -200,13 +242,7 @@ export async function assignBatchesToInstructor(tenantId: string, userId: string
         const current = await tx.query<{ batch_id: string }>(
             `SELECT b.batch_id FROM academics.batches b WHERE b.tenant_id = $1 AND b.instructor_user_id::text = $2 AND ${OPEN_BATCH}`,
             [tenantId, userId]);
-        const assigned: string[] = [];
-        const reassignedFrom: Array<{ batchId: string; previousInstructorId: string }> = [];
-        for (const id of wanted) {
-            const result = await setBatchInstructorTx(tx, tenantId, id, userId, actorId);
-            if (result.changed) assigned.push(id);
-            if (result.changed && result.previous && result.previous !== userId) reassignedFrom.push({ batchId: id, previousInstructorId: result.previous });
-        }
+        // Batches handed back first, so they do not count as a timetable clash for the new ones (QA-A-05)
         const removed: string[] = [];
         for (const row of current) {
             if (!wanted.includes(row.batch_id)) {
@@ -214,6 +250,28 @@ export async function assignBatchesToInstructor(tenantId: string, userId: string
                 removed.push(row.batch_id);
             }
         }
+        const assigned: string[] = [];
+        const reassignedFrom: Array<{ batchId: string; previousInstructorId: string }> = [];
+        for (const id of wanted) {
+            const result = await setBatchInstructorTx(tx, tenantId, id, userId, actorId);
+            if (result.changed) assigned.push(id);
+            if (result.changed && result.previous && result.previous !== userId) reassignedFrom.push({ batchId: id, previousInstructorId: result.previous });
+        }
         return { assigned, removed, reassignedFrom, total: wanted.length };
     });
+}
+
+/**
+ * What the academy calls its instructors in messages, as the panel does: Coach (sports), Sensei (karate),
+ * Choreographer (dance), Mentor (arts), Teacher (tuition), otherwise Instructor (music, …) (QA-A-18).
+ */
+export async function instructorWord(tenantId: string): Promise<string> {
+    const [org] = await query<{ academy_type: string | null }>(`SELECT academy_type FROM tenant.organizations WHERE tenant_id = $1`, [tenantId]);
+    const type = (org?.academy_type ?? '').toLowerCase();
+    if (type.includes('sport')) return 'Coach';
+    if (type.includes('karate') || type.includes('martial')) return 'Sensei';
+    if (type.includes('dance')) return 'Choreographer';
+    if (type.includes('art')) return 'Mentor';
+    if (type.includes('tuition') || type.includes('test prep')) return 'Teacher';
+    return 'Instructor';
 }

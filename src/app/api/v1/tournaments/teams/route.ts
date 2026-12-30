@@ -1,3 +1,4 @@
+import { requireModuleInAcademy } from '@/lib/activities/academy-type';
 import { NextRequest } from 'next/server';
 import { query, withTransaction } from '@/lib/db/db';
 import { authorize, type RequestContext } from '@/lib/api/context';
@@ -97,6 +98,7 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'tournaments');
         await requireTournamentSchema();
         const t = await loadTournament(context, req.nextUrl.searchParams.get('tournamentId'));
         const teams = await query<{ teamId: string; name: string; discipline: string | null; ageGroup: string | null; branchName: string | null; coachName: string | null; rosterSize: number; registeredAt: string }>(
@@ -140,6 +142,7 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'tournaments');
         await requireTournamentSchema();
         requireTournamentManager(context);
         const body = await req.json();
@@ -186,6 +189,7 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'tournaments');
         await requireTournamentSchema();
         requireTournamentManager(context);
         const body = await req.json();
@@ -232,6 +236,7 @@ export async function DELETE(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'tournaments');
         await requireTournamentSchema();
         requireTournamentManager(context);
         const sp = req.nextUrl.searchParams;
