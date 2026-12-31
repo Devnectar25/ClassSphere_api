@@ -23,7 +23,10 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
+        // Teams belong to sports and karate academies; others are refused like every other module they lack (QA O-6)
         const params = req.nextUrl.searchParams;
+        // The coach list also feeds the instrument and equipment forms, so it stays open in every academy type
+        if (params.get('action') !== 'coaches') await requireModuleInAcademy(context, 'teams');
         if (params.get('action') === 'coaches') {
             // Readable by everyone who can manage teams, unlike GET /staff (QA S-017)
             const branch = context.restrictedBranchId ?? uuid(params.get('branchId'), 'Branch', { optional: true });

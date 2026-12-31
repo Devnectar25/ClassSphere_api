@@ -1,5 +1,6 @@
 import { NextRequest } from 'next/server';
-import { callFn } from '@/lib/db/db';
+import { callFn, query } from '@/lib/db/db';
+import { academyToday } from '@/lib/billing/course-period';
 import { authorize, resolveRequestContext } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { invoiceIdsInScope } from '@/lib/api/scope';
@@ -127,8 +128,11 @@ export async function GET(req: NextRequest) {
         );
 
         const allowed = await invoiceIdsInScope(context);
-        if (!allowed) return ok(context, data);
-        const items = (data.items as Array<{ invoiceId: string; overdueStatus: string; balanceAmount: number; lateFeeAmount: number | null }>).filter(i => allowed.has(i.invoiceId));
+        // Overdue = due before the academy's today, as on the Finance page and the dashboard. The list used the server's
+        // date and also counted invoices due today (QA O-4). Waived ones stay listed under their own status.
+        const today = await academyToday({ query }, context.tenantId);
+        const items = (data.items as Array<{ invoiceId: string; overdueStatus: string; balanceAmount: number; lateFeeAmount: number | null; dueDate: string }>)
+            .filter(i => (!allowed || allowed.has(i.invoiceId)) && (i.overdueStatus === 'waived' || String(i.dueDate).slice(0, 10) < today));
         const over = items.filter(i => i.overdueStatus === 'overdue' || Number(i.balanceAmount) > 0);
         return ok(context, {
             items,

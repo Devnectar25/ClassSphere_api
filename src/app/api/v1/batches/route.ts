@@ -11,6 +11,7 @@ import { assertInstructorFitsBatch, assertInstructorFree, eligibleInstructors, i
 import { can } from '@/lib/auth';
 import { assertBatchStartsWithProgram } from '@/lib/academics/program-dates';
 import { academyToday } from '@/lib/billing/course-period';
+import { notifyParentsOfBatchChange, timetableKey, type BatchSchedule } from '@/lib/academics/batch-notices';
 
 const MAX_CAPACITY = 1000;
 
@@ -204,9 +205,13 @@ export async function PUT(req: NextRequest) {
             return problem(context, req, 403, 'Forbidden', 'This batch belongs to another branch.');
         }
 
-        const [current] = await query<{ branch_id: string | null; course_id: string; capacity: number; start_date: string | null; end_date: string | null; status: string; instructor_user_id: string | null }>(
-            `SELECT branch_id, course_id, capacity, start_date::text, end_date::text, status, instructor_user_id FROM academics.batches WHERE tenant_id = $1 AND batch_id = $2`, [context.tenantId, batchId]);
+        const [current] = await query<{ branch_id: string | null; course_id: string; capacity: number; start_date: string | null; end_date: string | null; status: string; instructor_user_id: string | null; room: string | null }>(
+            `SELECT branch_id, course_id, capacity, start_date::text, end_date::text, status, instructor_user_id, room FROM academics.batches WHERE tenant_id = $1 AND batch_id = $2`, [context.tenantId, batchId]);
         if (!current) return problem(context, req, 404, 'Not Found', 'Batch not found.');
+        // The timetable before this edit, so parents are told only about a real change (QA DQ-2)
+        const timetableBefore = timetableKey(await query<BatchSchedule>(
+            `SELECT weekday, to_char(start_time, 'HH24:MI') AS "startTime", to_char(end_time, 'HH24:MI') AS "endTime" FROM academics.batch_schedules WHERE tenant_id = $1 AND batch_id = $2`,
+            [context.tenantId, batchId]), current.room);
         // Fields left out of the request keep their saved values (a partial update must not reset capacity or wipe the timetable)
         const courseId = body.courseId ? v.uuid(body.courseId, 'Course') as string : current.course_id;
         const cleanName = v.requiredText(name, 'Batch name', { min: 2, max: 150 });
@@ -262,6 +267,11 @@ export async function PUT(req: NextRequest) {
         );
         if (wantedInstructor !== current.instructor_user_id) {
             await setBatchInstructor(context.tenantId, batchId, wantedInstructor, context.actorId);
+            await notifyFormerInstructor(context.tenantId, context.actorId, current.instructor_user_id, wantedInstructor, batchId, name.trim());
+            await notifyParentsOfBatchChange({ tenantId: context.tenantId, batchId, actorId: context.actorId, change: 'instructor' });
+        }
+        if (timetableKey(keptSchedules as BatchSchedule[], room || null) !== timetableBefore) {
+            await notifyParentsOfBatchChange({ tenantId: context.tenantId, batchId, actorId: context.actorId, change: 'timetable' });
         }
         if (branchChanged) {
             await withTransaction(async tx => {
@@ -295,6 +305,18 @@ export async function PUT(req: NextRequest) {
     }
 }
 
+/** Tells an instructor taken off a batch (changed or removed) that it is no longer theirs (QA E2E-8). */
+async function notifyFormerInstructor(tenantId: string, actorId: string, previous: string | null | undefined, next: string | null, batchId: string, name: string) {
+    if (!previous || previous === next) return;
+    const labels = await batchLabels(tenantId, batchId);
+    const where = `${name}${labels?.programName ? ` (${labels.programName})` : ''}`;
+    await emitNotification({
+        tenantId, module: 'batches', eventType: 'batch.instructor_unassigned', title: 'Batch no longer assigned to you',
+        message: `You are no longer the ${(await instructorWord(tenantId)).toLowerCase()} of ${where}. Its students and attendance are no longer in your lists.`,
+        priority: 'normal', entityType: 'batch', entityId: batchId, createdBy: actorId, recipientUserIds: [previous],
+    });
+}
+
 /**
  * Assign, reassign or remove the instructor of a batch (PATCH /batches { batchId, instructorUserId | null }).
  * Independent of creating either side; validated for branch and course eligibility; keeps the instructor's access in step.
@@ -323,6 +345,8 @@ export async function PATCH(req: NextRequest) {
                 priority: instructorId ? 'normal' : 'high', entityType: 'batch', entityId: batchId,
                 link: `/dashboard/batches?focus=${batchId}`, createdBy: context.actorId,
             });
+            await notifyFormerInstructor(context.tenantId, context.actorId, result.previous, instructorId, batchId, result.batch.name);
+            await notifyParentsOfBatchChange({ tenantId: context.tenantId, batchId, actorId: context.actorId, change: 'instructor' });
         }
         return ok(context, { batchId, instructorUserId: instructorId, previousInstructorId: result.previous, changed: result.changed });
     } catch (err) {

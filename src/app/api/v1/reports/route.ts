@@ -4,6 +4,8 @@ import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import * as v from '@/lib/api/validate';
 import { academyToday } from '@/lib/billing/course-period';
+import { academyCategory } from '@/lib/activities/academy-type';
+import { financeSchema } from '@/lib/finance/schema';
 
 /**
  * Reports, Dashboards & Compliance Audit API — branch-scoped
@@ -54,6 +56,58 @@ async function tournamentStats(tenantId: string, branchId: string | null) {
     };
 }
 
+/** The event each academy type puts on, like a sports academy's tournaments; its entry fees use the key "event-entry-<event>-<student>". */
+const SHOWCASE: Record<string, string> = { music: 'recital', dance: 'performance', creative: 'exhibition' };
+
+/**
+ * Dashboard cards for academy types without tournaments, in the same spirit as the tournament cards (real figures only):
+ * music / dance / creative: their showcase event (recital, performance, exhibition) and its entry fees, plus grade exams
+ * ahead, instruments on rent, costumes or kits issued, portfolio reviews. Branch users see their branch (academy-wide events
+ * included) and their branch's students. Null for sports and karate (tournament cards) and tuition.
+ */
+async function categoryStats(tenantId: string, branchId: string | null) {
+    const category = await academyCategory(tenantId);
+    const today = await academyToday({ query }, tenantId);
+    const kind = SHOWCASE[category];
+    if (!kind) return null;
+    const [ev] = await query<{ upcoming: number; live: number; entries: number; completed: number }>(
+        `SELECT count(*) FILTER (WHERE status = 'scheduled' AND event_date > $3::date)::int AS upcoming,
+                count(*) FILTER (WHERE status = 'scheduled' AND event_date <= $3::date AND COALESCE(end_date, event_date) >= $3::date)::int AS live,
+                COALESCE(sum((SELECT count(*) FROM activities.event_participants p WHERE p.event_id = e.event_id))
+                    FILTER (WHERE status = 'scheduled' AND COALESCE(end_date, event_date) >= $3::date), 0)::int AS entries,
+                count(*) FILTER (WHERE status = 'completed' AND date_trunc('year', event_date) = date_trunc('year', $3::date))::int AS completed
+         FROM activities.events e
+         WHERE e.tenant_id = $1 AND e.kind = $4 AND ($2::uuid IS NULL OR e.branch_id IS NULL OR e.branch_id = $2::uuid)`,
+        [tenantId, branchId, today, kind]);
+    // Entry fees of this event kind; a music academy's instrument rental charges are counted with them
+    const [fees] = await query<{ invoiced: string; collected: string; outstanding: string; unpaid: number }>(
+        `SELECT COALESCE(sum(i.total_amount), 0)::text AS invoiced, COALESCE(sum(i.paid_amount), 0)::text AS collected,
+                COALESCE(sum(GREATEST(i.balance_amount, 0)), 0)::text AS outstanding, count(*) FILTER (WHERE i.balance_amount > 0)::int AS unpaid
+         FROM billing.invoices i LEFT JOIN academics.students s ON s.student_id = i.student_id
+         WHERE i.tenant_id = $1 AND i.status NOT IN ('void', 'cancelled', 'waived') AND ($2::uuid IS NULL OR s.branch_id = $2::uuid)
+           AND ((i.idempotency_key LIKE 'event-entry-%' AND EXISTS (SELECT 1 FROM activities.events e
+                    WHERE e.tenant_id = i.tenant_id AND e.kind = $3 AND e.event_id::text = substring(i.idempotency_key FROM 13 FOR 36)))
+                OR ($4 AND i.idempotency_key LIKE 'rental-%'))`,
+        [tenantId, branchId, kind, category === 'music']);
+    const [extra] = await query<{ exams_ahead: number; issued: number; reviews_month: number }>(
+        `SELECT (SELECT count(*)::int FROM activities.assessments a LEFT JOIN academics.students s ON s.student_id = a.student_id
+                 WHERE a.tenant_id = $1 AND a.kind = 'grade-exam' AND a.result = 'pending' AND a.assessed_on >= $3::date
+                   AND ($2::uuid IS NULL OR s.branch_id = $2::uuid)) AS exams_ahead,
+                (SELECT COALESCE(sum(x.quantity), 0)::int FROM activities.inventory_issues x JOIN activities.inventory_items it ON it.item_id = x.item_id
+                 LEFT JOIN academics.students s ON s.student_id = x.student_id
+                 WHERE x.tenant_id = $1 AND x.status = 'issued' AND it.kind = $4 AND ($2::uuid IS NULL OR s.branch_id = $2::uuid)) AS issued,
+                (SELECT count(*)::int FROM activities.assessments a LEFT JOIN academics.students s ON s.student_id = a.student_id
+                 WHERE a.tenant_id = $1 AND a.kind = 'portfolio' AND date_trunc('month', a.assessed_on) = date_trunc('month', $3::date)
+                   AND ($2::uuid IS NULL OR s.branch_id = $2::uuid)) AS reviews_month`,
+        [tenantId, branchId, today, ({ music: 'instrument', dance: 'costume', creative: 'kit' } as Record<string, string>)[category]]);
+    return {
+        category, kind,
+        events: { upcoming: ev?.upcoming ?? 0, inProgress: ev?.live ?? 0, entries: ev?.entries ?? 0, completedThisYear: ev?.completed ?? 0 },
+        fees: { invoiced: Number(fees?.invoiced ?? 0), collected: Number(fees?.collected ?? 0), outstanding: Number(fees?.outstanding ?? 0), unpaidInvoices: fees?.unpaid ?? 0 },
+        gradeExamsAhead: extra?.exams_ahead ?? 0, itemsIssued: extra?.issued ?? 0, portfolioReviewsThisMonth: extra?.reviews_month ?? 0,
+    };
+}
+
 /** The latest audit entries that belong to one branch: its students, their payments and invoices, or entries naming the branch. Never salaries. */
 async function branchActivity(tenantId: string, branchId: string) {
     const rows = await query<{ action: string; entity_type: string; details: unknown; created_at: string }>(
@@ -94,13 +148,44 @@ export async function GET(req: NextRequest) {
                 const summary = await callFn<Record<string, unknown>>('reporting.fn_dashboard_summary', context.tenantId, context.branchId);
                 // A branch manager sees only their branch's activity: the summary's audit feed is academy-wide (QA BUG-R-04/A-07)
                 if (context.restrictedBranchId) summary.recentActivity = await branchActivity(context.tenantId, context.restrictedBranchId);
-                return ok(context, { ...summary, tournaments: await tournamentStats(context.tenantId, context.branchId) });
+                // "New this month" counts students who joined this month and are still active, like the Active students figure
+                // beside it (QA O-14: a withdrawn student made it +9 against 8 active)
+                const stats = summary.stats as Record<string, unknown> | undefined;
+                if (stats) {
+                    const [fresh] = await query<{ n: number }>(
+                        `SELECT count(*)::int AS n FROM academics.students s JOIN tenant.organizations o ON o.tenant_id = s.tenant_id
+                         WHERE s.tenant_id = $1 AND s.status = 'active' AND ($2::uuid IS NULL OR s.branch_id = $2::uuid)
+                           AND (s.created_at AT TIME ZONE o.timezone)::date >= date_trunc('month', (now() AT TIME ZONE o.timezone))::date`,
+                        [context.tenantId, context.branchId]);
+                    stats.newStudentsThisMonth = fresh?.n ?? 0;
+                }
+                return ok(context, { ...summary, tournaments: await tournamentStats(context.tenantId, context.branchId),
+                    categoryCards: await categoryStats(context.tenantId, context.branchId) });
             }
             case 'activities':
                 // Memberships, matches, events, facilities, inventory and assessments (category modules)
                 return ok(context, await callFn('activities.fn_activity_summary', context.tenantId, context.branchId));
-            case 'collection':
-                return ok(context, await callFn('reporting.fn_collection_report', context.tenantId, context.branchId));
+            case 'collection': {
+                const report = await callFn<{ monthlyCollection?: Array<{ month: string; refunds: number }>; summary?: { totalRefunds: number } }>(
+                    'reporting.fn_collection_report', context.tenantId, context.branchId);
+                // Refunds paid back through the Finance panel (billing.refunds, status processed) count as refunds here too, as
+                // on the Finance page (QA O-3: the report showed ₹0 and did not reduce net collection)
+                if ((await financeSchema()).refunds && report?.summary) {
+                    const refunds = await query<{ month: string; recent: boolean; amount: string }>(
+                        `SELECT to_char(date_trunc('month', r.processed_at), 'Mon') AS month,
+                                date_trunc('month', r.processed_at) >= date_trunc('month', now()) - INTERVAL '5 months' AS recent, SUM(r.amount)::text AS amount
+                         FROM billing.refunds r LEFT JOIN academics.students s ON s.student_id = r.student_id
+                         WHERE r.tenant_id = $1 AND r.status = 'processed' AND r.processed_at IS NOT NULL
+                           AND ($2::uuid IS NULL OR COALESCE(r.branch_id, s.branch_id) = $2::uuid)
+                         GROUP BY 1, 2`, [context.tenantId, context.branchId]);
+                    for (const r of refunds) {
+                        report.summary.totalRefunds = Math.round((Number(report.summary.totalRefunds) + Number(r.amount)) * 100) / 100;
+                        const m = r.recent ? report.monthlyCollection?.find(x => x.month === r.month) : undefined;
+                        if (m) m.refunds = Math.round((Number(m.refunds) + Number(r.amount)) * 100) / 100;
+                    }
+                }
+                return ok(context, report);
+            }
             case 'aging':
                 return ok(context, await callFn('reporting.fn_fee_aging', context.tenantId, context.branchId));
             case 'attendance': {
@@ -153,28 +238,40 @@ export async function GET(req: NextRequest) {
                     outstanding_amount: string;
                     invoice_count: number;
                 }>(
-                    `SELECT fh.fee_head_id,
-                            COALESCE(fh.code, upper(ii.item_type)) AS code,
-                            COALESCE(fh.name, initcap(replace(ii.item_type, '_', ' '))) AS name,
-                            COALESCE(SUM(ii.amount), 0)::text AS billed_amount,
-                            COALESCE(SUM(
-                                CASE WHEN i.total_amount > 0 THEN ROUND(ii.amount * (i.paid_amount / i.total_amount), 2) ELSE 0 END
-                            ), 0)::text AS collected_amount,
-                            COALESCE(SUM(
-                                CASE WHEN i.total_amount > 0 THEN ROUND(ii.amount * (i.balance_amount / i.total_amount), 2) ELSE 0 END
-                            ), 0)::text AS outstanding_amount,
-                            COUNT(DISTINCT i.invoice_id)::int AS invoice_count
-                     FROM billing.invoice_items ii
-                     JOIN billing.invoices i ON i.invoice_id = ii.invoice_id
-                     JOIN academics.students s ON s.student_id = i.student_id
-                     LEFT JOIN billing.fee_heads fh ON fh.fee_head_id = ii.fee_head_id
-                     WHERE ii.tenant_id = $1
-                       AND i.status NOT IN ('void', 'cancelled', 'waived')
-                       AND ii.item_type NOT IN ('credit_adjustment')
-                       AND ii.amount > 0
-                       AND ($2::uuid IS NULL OR s.branch_id = $2::uuid)
-                     GROUP BY fh.fee_head_id, COALESCE(fh.code, upper(ii.item_type)), COALESCE(fh.name, initcap(replace(ii.item_type, '_', ' ')))
-                     ORDER BY COALESCE(SUM(ii.amount), 0) DESC`,
+                    // Every billed line by fee head. Monthly-cycle invoices have no item lines, so they count as Tuition; charge lines
+                    // without a named fee head are named by what they are (QA O-19: a "FEE_HEAD / Fee Head" row, and cycle tuition missing)
+                    `WITH lines AS (
+                        SELECT i.invoice_id, i.total_amount, i.paid_amount, i.balance_amount, ii.amount, ii.fee_head_id, ii.item_type, COALESCE(i.idempotency_key, '') AS charge_key
+                        FROM billing.invoice_items ii
+                        JOIN billing.invoices i ON i.invoice_id = ii.invoice_id
+                        JOIN academics.students s ON s.student_id = i.student_id
+                        WHERE ii.tenant_id = $1 AND i.status NOT IN ('void', 'cancelled', 'waived') AND ii.item_type NOT IN ('credit_adjustment') AND ii.amount > 0
+                          AND ($2::uuid IS NULL OR s.branch_id = $2::uuid)
+                        UNION ALL
+                        SELECT i.invoice_id, i.total_amount, i.paid_amount, i.balance_amount, i.total_amount, NULL, 'tuition', COALESCE(i.idempotency_key, '')
+                        FROM billing.invoices i
+                        JOIN academics.students s ON s.student_id = i.student_id
+                        WHERE i.tenant_id = $1 AND i.status NOT IN ('void', 'cancelled', 'waived') AND i.total_amount > 0
+                          AND NOT EXISTS (SELECT 1 FROM billing.invoice_items x WHERE x.invoice_id = i.invoice_id)
+                          AND ($2::uuid IS NULL OR s.branch_id = $2::uuid)
+                    ), named AS (
+                        SELECT l.*, fh.fee_head_id AS head_id,
+                               COALESCE(fh.code, CASE WHEN l.charge_key LIKE 'rental-%' THEN 'RENTAL' WHEN l.charge_key LIKE 'event-entry-%' THEN 'EVENT_ENTRY'
+                                   WHEN l.charge_key LIKE 'tournament-entry-%' THEN 'TOURNAMENT_ENTRY' WHEN l.charge_key LIKE 'welcome-kit-%' THEN 'WELCOME_KIT'
+                                   WHEN l.item_type = 'tuition' THEN 'TUITION' WHEN l.item_type = 'fee_head' THEN 'OTHER' ELSE upper(l.item_type) END) AS code,
+                               COALESCE(fh.name, CASE WHEN l.charge_key LIKE 'rental-%' THEN 'Instrument / rental charges' WHEN l.charge_key LIKE 'event-entry-%' THEN 'Performance & event entries'
+                                   WHEN l.charge_key LIKE 'tournament-entry-%' THEN 'Tournament entries' WHEN l.charge_key LIKE 'welcome-kit-%' THEN 'Welcome kits'
+                                   WHEN l.item_type = 'tuition' THEN 'Tuition' WHEN l.item_type = 'fee_head' THEN 'Other fees' ELSE initcap(replace(l.item_type, '_', ' ')) END) AS name
+                        FROM lines l LEFT JOIN billing.fee_heads fh ON fh.fee_head_id = l.fee_head_id
+                    )
+                    SELECT head_id AS fee_head_id, code, name,
+                           COALESCE(SUM(amount), 0)::text AS billed_amount,
+                           COALESCE(SUM(CASE WHEN total_amount > 0 THEN ROUND(amount * (paid_amount / total_amount), 2) ELSE 0 END), 0)::text AS collected_amount,
+                           COALESCE(SUM(CASE WHEN total_amount > 0 THEN ROUND(amount * (balance_amount / total_amount), 2) ELSE 0 END), 0)::text AS outstanding_amount,
+                           COUNT(DISTINCT invoice_id)::int AS invoice_count
+                    FROM named
+                    GROUP BY head_id, code, name
+                    ORDER BY COALESCE(SUM(amount), 0) DESC`,
                     [context.tenantId, context.branchId]
                 );
                 return ok(context, rows.map(r => ({

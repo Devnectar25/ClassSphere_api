@@ -419,7 +419,7 @@ export async function getStudentCourseFeeBreakdown(
     const unlinked = invoiceRows.filter(inv => !inv.enrollment_id || !known.has(inv.enrollment_id));
     if (unlinked.length > 0) {
         courses.push(buildCourse(unlinked, {
-            enrollmentId: null, enrollmentStatus: null, courseId: 'general-dues', courseTitle: 'General Academy Tuition', courseCode: 'GEN-001',
+            enrollmentId: null, enrollmentStatus: null, courseId: 'general-dues', courseTitle: 'Other fees & charges', courseCode: 'GEN-001',
             advanceCredit: 0, feePlan: null, feePlanPending: false
         }, 0));
     }
@@ -632,6 +632,8 @@ async function resolvePaymentScope(tx: Queryable, params: {
          ORDER BY (invoice_id = $4::uuid) DESC NULLS LAST, invoices.due_date, installment_number NULLS LAST, invoice_number
          FOR UPDATE`,
         [tenantId, studentId, enrollmentId, invoiceId ?? null]);
+    // A charge with no course (entry fee, rental) is named by its own description in messages, not as tuition (QA E2E-14)
+    if (!enrollmentId && invoices[0]?.designation) courseTitle = invoices[0].designation;
     let fallbackInvoiceId = invoiceId ?? invoices[0]?.invoice_id;
     if (!fallbackInvoiceId) {
         const [last] = await tx.query<{ invoice_id: string }>(
@@ -971,9 +973,21 @@ export async function createFeePaymentOrder(params: {
     const scope = await withTransaction(async tx => {
         await lockStudent(tx, tenantId, studentId);
         const found = await resolvePaymentScope(tx, params);
-        const due = found.invoices.reduce((total, i) => total + toMinor(i.balance_amount), 0);
-        if (due === 0) throw billingError('invalid', `${found.courseTitle} has no outstanding balance.`);
-        if (toMinor(amount) > due) throw billingError('invalid', `Amount exceeds the outstanding balance of ${fromMinor(due).toFixed(2)} for ${found.courseTitle}.`);
+        // A bank or counter payment the parent declared is not settled until Finance verifies it, but it must not be paid
+        // a second time online meanwhile (QA E2E-3); the same rule as declarePayment
+        const pending = await tx.query<{ invoice_id: string; amount: string }>(
+            `SELECT invoice_id, SUM(amount)::text AS amount FROM billing.payments
+             WHERE tenant_id = $1 AND student_id = $2 AND status = 'verification_pending' GROUP BY invoice_id`, [tenantId, studentId]);
+        const awaiting = (id: string) => toMinor(pending.find(p => p.invoice_id === id)?.amount);
+        const balance = found.invoices.reduce((total, i) => total + toMinor(i.balance_amount), 0);
+        const due = found.invoices.reduce((total, i) => total + Math.max(0, toMinor(i.balance_amount) - awaiting(i.invoice_id)), 0);
+        if (balance === 0) throw billingError('invalid', `${found.courseTitle} has no outstanding balance.`);
+        if (due === 0) throw billingError('conflict', `The balance of ${found.courseTitle} has already been declared as paid and is waiting for the academy to verify it.`);
+        if (toMinor(amount) > due) {
+            throw billingError('invalid', balance > due
+                ? `Amount exceeds the ${fromMinor(due).toFixed(2)} still to pay for ${found.courseTitle} (${fromMinor(balance - due).toFixed(2)} is waiting for verification).`
+                : `Amount exceeds the outstanding balance of ${fromMinor(due).toFixed(2)} for ${found.courseTitle}.`);
+        }
         return found;
     });
 

@@ -149,7 +149,7 @@ test('absence request API returns one record per submitted date-range request', 
     );
     assert.equal(cancelledNotifications.length, 1);
     assert.equal(cancelledNotifications[0].event_type, 'absence.rejected');
-    assert.match(cancelledNotifications[0].message, /Your absence request has been cancelled\./);
+    assert.match(cancelledNotifications[0].message, /Your absence request was not approved by the academy\./);
     assert.match(cancelledNotifications[0].message, /2026-12-15 – 2026-12-16/);
     assert.match(cancelledNotifications[0].message, /Decision date: \d{4}-\d{2}-\d{2}/);
 

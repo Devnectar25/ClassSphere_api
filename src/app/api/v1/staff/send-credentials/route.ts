@@ -42,11 +42,15 @@ export async function POST(req: NextRequest) {
             logo_url: string | null;
             primary_color: string | null;
             tagline: string | null;
+            address: string | null;
+            phone: string | null;
         }>(
             `SELECT m.role, u.email, u.full_name, m.branch_id, o.name AS org_name, o.slug,
                     o.branding->>'logoUrl' AS logo_url,
                     o.branding->>'primaryColor' AS primary_color,
-                    o.branding->>'tagline' AS tagline
+                    o.branding->>'tagline' AS tagline,
+                    COALESCE(NULLIF(o.branding->>'academyAddress', ''), o.settings->>'address') AS address,
+                    COALESCE(NULLIF(o.branding->>'academyPhone', ''), o.settings->>'phone') AS phone
              FROM tenant.memberships m
              JOIN identity_app.users u ON u.user_id = m.user_id
              JOIN tenant.organizations o ON o.tenant_id = m.tenant_id
@@ -72,7 +76,7 @@ export async function POST(req: NextRequest) {
         const introText = isReset
             ? `Your ${member.org_name} ${roleName} password has been reset. Your old password no longer works.`
             : `Your ${member.org_name} ${roleName} account is ready.`;
-        const { html, attachments } = buildCredentialEmail({
+        const { html, attachments } = await buildCredentialEmail({
             recipientGreeting: `Hi ${member.full_name},`,
             introText,
             portalBadge: roleName,
@@ -80,6 +84,8 @@ export async function POST(req: NextRequest) {
             tagline: member.tagline,
             logoUrl: member.logo_url,
             primaryColor: member.primary_color,
+            address: member.address,
+            phone: member.phone,
             portalUrl: signInUrl || null,
             portalUrlLabel: 'Sign-in Page',
             email: member.email,

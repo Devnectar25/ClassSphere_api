@@ -5,6 +5,7 @@ import { academyToday } from '@/lib/billing/course-period';
 import { writeAudit } from '@/lib/billing/credit-ledger';
 import { can } from '@/lib/auth';
 import { financeSchema } from '@/lib/finance/schema';
+import { academyCategory, type AcademyCategory } from '@/lib/activities/academy-type';
 
 /** True when n has at most 2 decimal places (tolerant of float noise: 19.99 * 100 = 1998.9999999999998). */
 export const hasTwoDecimals = (n: number) => Math.abs(n * 100 - Math.round(n * 100)) < 1e-6;
@@ -22,10 +23,29 @@ export function shiftYears(date: string, years: number): string {
  * Salary payments create expenses with source 'payroll'; those are changed through payroll, not here.
  */
 
-export const EXPENSE_CATEGORIES = [
-    'Rent', 'Utilities', 'Salaries', 'Equipment', 'Maintenance', 'Marketing', 'Travel', 'Supplies', 'Events', 'Software',
-    'Taxes & Fees', 'Tournament Expenses', 'Performance Expenses', 'Medical Expenses', 'Other',
-] as const;
+/** Running costs every academy has */
+const COMMON_CATEGORIES = ['Rent', 'Utilities', 'Salaries', 'Maintenance', 'Marketing', 'Travel', 'Software', 'Taxes & Fees'];
+
+/** Each academy type's own spending, offered after the common ones (the owner's request: categories that fit the academy) */
+export const TYPE_CATEGORIES: Record<AcademyCategory, string[]> = {
+    tuition: ['Books & Study Material', 'Printing & Stationery', 'Exam Expenses', 'Classroom Equipment', 'Events'],
+    sports: ['Sports Equipment', 'Ground & Facility Booking', 'Uniforms & Kits', 'Tournament Expenses', 'Medical Expenses', 'Events'],
+    karate: ['Training Equipment', 'Uniforms (Gi) & Belts', 'Belt Grading Expenses', 'Tournament Expenses', 'Medical Expenses', 'Events'],
+    dance: ['Costumes', 'Performance Expenses', 'Music & Sound', 'Makeup & Accessories', 'Studio Equipment', 'Events'],
+    music: ['Instrument Purchase & Repair', 'Performance Expenses', 'Sheet Music & Books', 'Sound & Recording', 'Exam Board Fees', 'Events'],
+    creative: ['Art Supplies & Materials', 'Material Kits', 'Exhibition Expenses', 'Framing & Printing', 'Events'],
+};
+
+/** The categories one academy is offered: common, then its type's own, then Other (a name can be typed in for Other) */
+export function expenseCategoriesFor(category: AcademyCategory): string[] {
+    return [...COMMON_CATEGORIES, ...TYPE_CATEGORIES[category], 'Other'];
+}
+
+/** Every standard name of any academy type (and the earlier list), so a typed name is stored under its standard spelling */
+export const EXPENSE_CATEGORIES = [...new Set([
+    ...COMMON_CATEGORIES, ...Object.values(TYPE_CATEGORIES).flat(),
+    'Equipment', 'Supplies', 'Tournament Expenses', 'Performance Expenses', 'Medical Expenses', 'Other',
+])];
 
 export const PAYMENT_METHODS = ['Cash', 'Bank Transfer', 'UPI', 'Card', 'Cheque', 'Other'] as const;
 
@@ -171,10 +191,11 @@ export async function listExpenses(context: RequestContext, f: ExpenseFilters) {
         [...scopeParams, today]);
     // Typed categories already in use, so they can be filtered on and picked again; a branch user only sees those of
     // their own branch's expenses (QA B-12: a branch manager saw other branches' custom categories)
+    const offered = expenseCategoriesFor(await academyCategory(context.tenantId));
     const custom = await query<{ category: string }>(
         `SELECT DISTINCT category FROM billing.expenses
          WHERE tenant_id = $1 AND NOT is_void AND NOT (category = ANY($2::text[])) AND ($3::uuid IS NULL OR branch_id = $3::uuid)
-         ORDER BY category`, [context.tenantId, [...EXPENSE_CATEGORIES], context.restrictedBranchId ?? null]);
+         ORDER BY category`, [context.tenantId, offered, context.restrictedBranchId ?? null]);
     const filteredTotal = byCategory.reduce((sum, c) => sum + Number(c.total), 0);
     const [awaiting] = withApproval ? await query<{ total: number; count: number }>(
         `SELECT COALESCE(SUM(e.amount), 0)::float AS total, COUNT(*)::int AS count FROM billing.expenses e WHERE ${where} AND NOT e.is_void AND e.approval_status = 'pending'`, params) : [{ total: 0, count: 0 }];
@@ -183,6 +204,8 @@ export async function listExpenses(context: RequestContext, f: ExpenseFilters) {
         summary: { total: Math.round(filteredTotal * 100) / 100, count: byCategory.reduce((n, c) => n + c.count, 0), byCategory, byMonth: fillMonths(byMonth, f.from, f.to ?? (f.from ? today : null)),
             thisMonth: totals.this_month, lastMonth: totals.last_month, thisYear: totals.this_year,
             pendingApproval: { total: awaiting.total, count: awaiting.count }, approvalEnabled: withApproval },
-        categories: [...EXPENSE_CATEGORIES, ...custom.map(c => c.category)], paymentMethods: PAYMENT_METHODS,
+        // This academy type's list; categories already used that are not in it (typed ones, or from the earlier common list)
+        // follow, so older expenses can still be filtered on and edited
+        categories: [...offered.filter(c => c !== 'Other'), ...custom.map(c => c.category), 'Other'], paymentMethods: PAYMENT_METHODS,
     };
 }

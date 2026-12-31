@@ -137,8 +137,9 @@ export async function PATCH(req: NextRequest) {
         await emitNotification({
             tenantId: context.tenantId, module: 'attendance',
             eventType: approved ? 'absence.approved' : 'absence.rejected',
-            title: approved ? 'Absence request confirmed' : 'Absence request cancelled',
-            message: `Your absence request has been ${approved ? 'confirmed' : 'cancelled'}. Student: ${absence.student_name}. Date: ${dateRange}. Decision date: ${decisionDate}.`,
+            // A refusal by the academy is 'not approved', not 'cancelled' (which reads as if the parent withdrew it) (QA DQ-7)
+            title: approved ? 'Absence request confirmed' : 'Absence request not approved',
+            message: `Your absence request ${approved ? 'has been confirmed' : 'was not approved by the academy'}. Student: ${absence.student_name}. Date: ${dateRange}. Decision date: ${decisionDate}.`,
             priority: 'normal', entityType: 'absence_request', entityId: absence.request_id,
             link: `/portal?absenceRequestId=${encodeURIComponent(absence.request_id)}&studentId=${encodeURIComponent(absence.student_id)}`,
             metadata: { requestId: absence.request_id, studentId: absence.student_id, studentName: absence.student_name, fromDate: absence.from_date, toDate: absence.to_date, decisionDate, status: nextStatus },

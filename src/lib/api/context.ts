@@ -4,6 +4,7 @@ import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 import { callFn } from '@/lib/db/db';
 import { staffMembership } from '@/lib/api/scope';
 import { query } from '@/lib/db/db';
+import { pageAccessRefusal } from '@/lib/api/page-access';
 
 /**
  * Tenant Context Derivation & RBAC Resolution
@@ -199,6 +200,11 @@ export async function authorize(req: NextRequest, permission: Permission | 'plat
             const member = await staffMembership(context.tenantId, context.actorId);
             context.restrictedBranchId = member?.branchId ?? null;
             context.branchId = context.restrictedBranchId ?? requestedBranch(req);
+        }
+        // Pages the academy owner restricted for this role (Role & Page Access); only ever lowers access
+        if (!context.isPlatformAdmin) {
+            const refusal = await pageAccessRefusal(context.tenantId, context.actorRole, req);
+            if (refusal) return deny(403, 'Forbidden', refusal);
         }
     } catch (err) {
         console.error(`[${correlationId}] authorize failed:`, err);

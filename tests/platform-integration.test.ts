@@ -8,9 +8,14 @@ import { can, hashPassword, signToken, verifyPassword, verifyToken } from '../sr
 
 process.env.AUTH_SECRET ??= 'test-secret-for-session-tokens-0123456789';
 
-// Runs against a fresh in-memory PGlite database with the schema applied, or against DATABASE_URL
-// when set (each run then provisions isolated tenants and removes them afterwards).
-if (!process.env.DATABASE_URL) process.env.DATABASE_DIR = 'memory://';
+// Always a fresh in-memory PGlite database with the schema applied. A real database is used only when TEST_SHARED_DATABASE=1
+// is set on purpose: a DATABASE_URL picked up from .env (npm test loaded it) used to put test academies into the shared
+// database. With the opt-in, each run provisions isolated tenants and removes them afterwards.
+if (process.env.TEST_SHARED_DATABASE !== '1') {
+    delete process.env.DATABASE_URL;
+    process.env.DATABASE_DIR = 'memory://';
+}
+for (const k of Object.keys(process.env)) if (/^(SMTP_|MAIL_)/.test(k)) delete process.env[k]; // tests never send email
 const createdTenants: string[] = [];
 const actor = randomUUID();
 const suffix = randomUUID().slice(0, 8);
@@ -397,10 +402,12 @@ test('Courses, subjects, tests, grading & parent portal results', async (t) => {
     const chemistry = subjects.find(s => s.name === 'Chemistry')!.subjectId;
     const test1 = await callFn<{ testId: string }>('academics.fn_test_schedule', academy.tenantId, batch.batch_id, 'Unit Test 1', 'Unit Test',
         '2026-10-20', JSON.stringify([{ subjectId: physics, maxMarks: 50 }, { subjectId: chemistry, maxMarks: 50 }]), actor);
+    // The test has taken place: it is marked completed before marks are entered (rule added after this test was written)
+    await callFn('academics.fn_test_complete', academy.tenantId, test1.testId, new Date().toISOString().slice(0, 10), actor);
 
     await t.test('marks above the maximum are rejected', async () => {
         await assert.rejects(callFn('academics.fn_test_results_save', academy.tenantId, test1.testId,
-            JSON.stringify([{ studentId: asha.studentId, subjectId: physics, marks: 51 }]), actor), { code: '22023' });
+            JSON.stringify([{ studentId: asha.studentId, subjectId: physics, marks: 51 }]), actor), { code: '22023', message: /Marks must be between 0 and 50/ });
     });
 
     await t.test('report card computes totals, percentage, grade and rank', async () => {

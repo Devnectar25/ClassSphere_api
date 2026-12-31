@@ -25,6 +25,9 @@ export async function feeLedger(context: RequestContext, p: Period, sp: URLSearc
     if (status && !INVOICE_STATUSES.includes(status)) invalid(`Status must be one of: ${INVOICE_STATUSES.join(', ')}.`);
     if (source && !SOURCES.includes(source)) invalid(`Source must be one of: ${SOURCES.join(', ')}.`);
     const dateBy = sp.get('dateBy') === 'issued' ? `(i.created_at AT TIME ZONE o.timezone)::date` : 'i.due_date';
+    // Fee name (the invoice's description), e.g. one kind of "Other fee" such as an exam fee or a late fee
+    const feeName = (sp.get('feeName') ?? '').trim();
+    if (feeName.length > 100) invalid('Fee name is too long.');
     const rows = await query<Row>(
         `SELECT * FROM (
             SELECT i.invoice_id, i.invoice_number, (i.created_at AT TIME ZONE o.timezone)::date::text AS invoice_date, i.due_date::text AS due_date,
@@ -43,13 +46,21 @@ export async function feeLedger(context: RequestContext, p: Period, sp: URLSearc
             WHERE i.tenant_id = $1 AND ${dateBy} BETWEEN $2::date AND $3::date AND ${STUDENT_BRANCH} AND i.status <> 'draft'
          ) t
          WHERE ($6::text IS NULL OR t.status = $6) AND ($7::text IS NULL OR t.source = $7)
-           AND ($8::text IS NULL OR t.student ILIKE $8 OR t.invoice_number ILIKE $8 OR COALESCE(t.guardian, '') ILIKE $8)
+           AND ($8::text IS NULL OR t.student ILIKE $8 OR t.invoice_number ILIKE $8 OR COALESCE(t.guardian, '') ILIKE $8 OR t.designation ILIKE $8)
+           AND ($9::text IS NULL OR t.designation ILIKE $9)
          ORDER BY t.due_date DESC, t.invoice_number DESC LIMIT ${LIMIT + 1}`,
-        [...base(context, p), p.today, status, source, like(searchOf(sp))]);
+        [...base(context, p), p.today, status, source, like(searchOf(sp)), like(feeName || null)]);
+    // The names of the other fees of the period, offered as suggestions in the fee-name search
+    const otherFeeNames = source === 'other' ? (await query<{ name: string }>(
+        `SELECT DISTINCT btrim(i.designation) AS name FROM billing.invoices i
+         JOIN academics.students s ON s.student_id = i.student_id JOIN tenant.organizations o ON o.tenant_id = i.tenant_id
+         WHERE i.tenant_id = $1 AND ${dateBy} BETWEEN $2::date AND $3::date AND ${STUDENT_BRANCH} AND i.status <> 'draft'
+           AND ${SOURCE_SQL} = 'other' AND btrim(i.designation) <> ''
+         ORDER BY 1 LIMIT 100`, base(context, p))).map(r => r.name) : undefined;
     const list = rows.slice(0, LIMIT).map(r => ({ ...r, subtotal: r2(r.subtotal), discount: r2(r.discount), tax: r2(r.tax), total: r2(r.total), paid: r2(r.paid), balance: r2(r.balance) }));
     const open = list.filter(r => r.status !== 'cancelled' && r.status !== 'waived');
     return {
-        rows: list, truncated: rows.length > LIMIT,
+        rows: list, truncated: rows.length > LIMIT, ...(otherFeeNames ? { otherFeeNames } : {}),
         totals: { total: r2(open.reduce((a, r) => a + r.total, 0)), paid: r2(open.reduce((a, r) => a + r.paid, 0)), balance: r2(open.reduce((a, r) => a + r.balance, 0)), count: list.length },
     };
 }

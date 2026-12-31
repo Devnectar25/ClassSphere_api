@@ -1,6 +1,29 @@
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { callFn } from '../src/lib/db/db.ts';
+import { randomUUID } from 'node:crypto';
+
+// Self-contained: its own throw-away in-memory database with three academies (it used to need a pre-filled development
+// database with at least 20 academies, so it failed everywhere else with "schema platform does not exist").
+delete process.env.DATABASE_URL;
+process.env.DATABASE_DIR = 'memory://';
+const { callFn, query, closeDb } = await import('@/lib/db/db');
+const { applyScripts } = await import('../database/migrate.ts');
+const CREATED = 3;
+let verifiedId = '';
+
+before(async () => {
+    await applyScripts(['migrations', 'functions']);
+    for (let i = 0; i < CREATED; i++) {
+        const t = await callFn<{ tenantId: string }>('tenant.fn_tenant_create', `Platform Test Academy ${i + 1}`, `platform-test-${randomUUID().slice(0, 8)}`, 'Music', 'INR', 'Asia/Kolkata', 'Enterprise', null, null, null, randomUUID());
+        if (i === 0) {
+            verifiedId = t.tenantId;
+            await query(`UPDATE tenant.organizations SET status = 'active', verification_status = 'verified' WHERE tenant_id = $1`, [t.tenantId]);
+        } else {
+            await query(`UPDATE tenant.organizations SET verification_status = 'pending' WHERE tenant_id = $1`, [t.tenantId]);
+        }
+    }
+});
+after(async () => { await closeDb(); });
 
 test('Academies Management Workflows & Authorization', async (t) => {
     // 1. Test listing & subsection counts
@@ -12,7 +35,7 @@ test('Academies Management Workflows & Authorization', async (t) => {
         }>('platform.fn_academies_list', null, 'all', 10, 0);
 
         assert.ok(typeof list.total === 'number');
-        assert.ok(list.total >= 20);
+        assert.ok(list.total >= CREATED);
         assert.ok(typeof list.counts.all === 'number');
         assert.ok(typeof list.counts.pending === 'number');
         assert.ok(typeof list.counts.verified === 'number');
@@ -97,7 +120,8 @@ test('Academies Management Workflows & Authorization', async (t) => {
     // 5. Test course creation authorization guard: unverified or suspended academies cannot publish courses
     await t.test('course creation guard rejects unverified or suspended academies', async () => {
         const pendingList = await callFn<{ academies: Array<{ tenantId: string }> }>('platform.fn_academies_list', null, 'pending', 1, 0);
-        if (pendingList.academies.length > 0) {
+        assert.ok(pendingList.academies.length > 0, 'a pending academy exists');
+        {
             const pendingTenantId = pendingList.academies[0].tenantId;
             await assert.rejects(
                 async () => {
@@ -123,10 +147,15 @@ test('Academies Management Workflows & Authorization', async (t) => {
         }
     });
 
+    await t.test('a verified, active academy can create a course', async () => {
+        const created = await callFn<{ courseId?: string; course_id?: string }>('academics.fn_course_create', verifiedId, 'Verified Course', 'VER-101', 'Music', 'Beginner', 3, 5000, 'monthly', 'Description', ['Subject A'], null);
+        assert.ok(created && (created.courseId || created.course_id), JSON.stringify(created));
+    });
+
     // 6. Test export function
     await t.test('export function returns matching academy records', async () => {
         const exported = await callFn<{ academies: Array<{ tenantId: string; name: string }> }>('platform.fn_academies_export', null, 'all', null);
         assert.ok(Array.isArray(exported.academies));
-        assert.ok(exported.academies.length >= 20);
+        assert.ok(exported.academies.length >= CREATED);
     });
 });

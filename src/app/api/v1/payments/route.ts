@@ -87,6 +87,10 @@ export async function POST(req: NextRequest) {
         if (!PAYMENT_METHODS.has(paymentMethod)) {
             return problem(context, req, 400, 'Validation Error', `Payment method must be one of: ${[...PAYMENT_METHODS].join(', ')}.`);
         }
+        // A gateway payment is recorded with its gateway payment id; a desk payment cannot claim to be one (QA O-7)
+        if ((paymentMethod === 'Razorpay' || paymentMethod === 'Razorpay AutoPay') && !(typeof gatewayPaymentId === 'string' && gatewayPaymentId.trim())) {
+            return problem(context, req, 400, 'Validation Error', 'A Razorpay payment is recorded by the online checkout. For a payment taken at the desk choose Cash, UPI, Bank Transfer, Cheque or Card.');
+        }
         // Refused rather than cut: a shortened cheque or UTR number would not match the bank's record
         const paymentReference = v.text(body.paymentReference, 'Payment reference', { max: 100, optional: true });
         const paymentDate = v.date(body.paymentDate, 'Payment date', { optional: true });
@@ -141,6 +145,8 @@ export async function POST(req: NextRequest) {
             idempotencyKey: context.idempotencyKey,
             recordedByActorId: context.actorId
         });
+        // A retried request (same Idempotency-Key or gateway payment) records nothing new and notifies no one again (QA E2E-5)
+        if ((result as { replayed?: boolean }).replayed) return ok(context, result);
 
         const [stu] = await query<{ full_name: string; branch_id: string | null }>(
             `SELECT TRIM(CONCAT(first_name, ' ', last_name)) AS full_name, branch_id FROM academics.students WHERE tenant_id = $1 AND student_id = $2`,

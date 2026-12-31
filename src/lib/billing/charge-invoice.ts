@@ -15,7 +15,8 @@ export async function raiseChargeInvoice(o: {
         if (existing.status === 'void') {
             await query(
                 `UPDATE billing.invoices
-                 SET status = 'pending', subtotal_amount = $3, total_amount = $3, balance_amount = $3, due_date = $4, designation = $5, updated_at = NOW()
+                 SET status = 'pending', subtotal_amount = $3, total_amount = $3, balance_amount = $3, due_date = $4, designation = $5,
+                     enrollment_id = NULL, updated_at = NOW()
                  WHERE tenant_id = $1 AND invoice_id = $2`,
                 [o.tenantId, existing.invoice_id, o.amount, o.dueDate, designation]);
             await query(`UPDATE billing.invoice_items SET amount = $3, description = $4 WHERE tenant_id = $1 AND invoice_id = $2`,
@@ -44,6 +45,9 @@ export async function raiseChargeInvoice(o: {
          VALUES ($1, $2, $3, $4, $5, $5, 0, $5, $6, 'pending', $7, $8) RETURNING invoice_id`,
         [o.tenantId, invoiceNo, o.studentId, period, o.amount, o.dueDate, designation, o.key]);
     if (!row) return null;
+    // The insert trigger (019) links an invoice to the learner's only active course; a charge is not part of the course
+    // fee, so it is kept apart and listed under "Other fees & charges" (QA E2E-4: the course card counted it as tuition paid)
+    await query(`UPDATE billing.invoices SET enrollment_id = NULL WHERE tenant_id = $1 AND invoice_id = $2`, [o.tenantId, row.invoice_id]);
     await query(`INSERT INTO billing.invoice_items (tenant_id, invoice_id, item_type, description, amount) VALUES ($1, $2, 'fee_head', $3, $4)`,
         [o.tenantId, row.invoice_id, designation, o.amount]);
     return { invoiceId: row.invoice_id, created: true };
