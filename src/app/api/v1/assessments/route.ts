@@ -79,7 +79,7 @@ export async function POST(req: NextRequest) {
             // Skill reports have their own portal page in a sports academy; every other kind is shown under Activities
             tenantId: context.tenantId, studentIds: [String(body.studentId)], page: body.kind === 'skill' ? 'progress' : 'activities', module: 'tests',
             eventType: 'assessment.added.parent', title: notice.title,
-            message: notice.message, entityType: 'assessment', createdBy: context.actorId,
+            message: notice.message, entityType: 'assessment', entityId: result.assessmentId, createdBy: context.actorId,
         });
         return ok(context, result, 201);
     } catch (err) {

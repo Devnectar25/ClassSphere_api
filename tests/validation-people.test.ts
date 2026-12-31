@@ -87,7 +87,8 @@ test('registration: an existing guardian is checked before the student is saved'
     const parentEmail = (await query<{ email: string }>(`SELECT email FROM academics.guardians WHERE guardian_id = $1`, [parent.guardianId]))[0].email;
     // A new parent record with the email of a known parent is refused; linking the known parent works
     const newParent = { mode: 'new', firstName: 'Mala', lastName: 'Test', relationship: 'Mother', email: parentEmail.toUpperCase(), phone: '+91 9800000002', countryCode: '+91' };
-    await expect(register({ email, guardian: newParent }), 409, /A parent with this email already exists\. Link the student to them instead\./);
+    // Registration names the parent and points to Step 2 (message improved after this test was written)
+    await expect(register({ email, guardian: newParent }), 409, /A parent \(.+\) with email ".+" already exists\. Use "Link Existing Guardian" in Step 2 to link this student to them\./);
     assert.equal(await studentsByEmail(email), 0);
     await expect(register({ email, guardian: { ...newParent, email: `x${++n}@t.test`, relationship: 'Boss' } }), 400, /relationship/);
     await expect(register({ email, guardian: { ...newParent, email: `x${++n}@t.test`, firstName: 'M'.repeat(101) } }), 400, /Guardian first name must be 100 characters/);
@@ -261,7 +262,7 @@ test('learners: only this academy\'s branches, no closed or full batch at regist
     await expect(register({ batchId: B.Full.batch, courseId: B.Full.course }), 400, /maximum capacity \(1\/1 seats\)/);
     await batch('Closed');
     await query(`UPDATE academics.batches SET status = 'completed' WHERE batch_id = $1`, [B.Closed.batch]);
-    await expect(register({ batchId: B.Closed.batch, courseId: B.Closed.course }), 400, /no longer takes new learners/);
+    await expect(register({ batchId: B.Closed.batch, courseId: B.Closed.course }), 400, /no longer takes new students/);
 
     // An edit that leaves out the status keeps "withdrawn"
     await expect(edit({ status: 'withdrawn' }), 200);

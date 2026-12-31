@@ -125,7 +125,8 @@ async function batchTimes(db: Tx, tenantId: string, batchId: string) {
 /** Throws a 400 explaining why this person cannot teach this batch; returns quietly when they can. */
 export async function assertInstructorFits(db: Tx | { query: typeof query }, tenantId: string, userId: string, batchId: string) {
     const batch = await batchRow(db, tenantId, batchId);
-    if (!batch) invalid('Batch not found.');
+    // Another academy's batch (or an unknown id) is not found, as everywhere else (QA E2E-11: it was a 400)
+    if (!batch) throw Object.assign(new Error('Batch not found.'), { code: 'P0002' });
     const member = await assertInstructorFitsBatch(db, tenantId, userId, batch);
     return { batch, member };
 }
@@ -205,7 +206,8 @@ async function syncMembershipBatch(tx: Tx, tenantId: string, userId: string, bat
  */
 export async function setBatchInstructorTx(tx: Tx, tenantId: string, batchId: string, userId: string | null, actorId: string) {
     const batch = await batchRow(tx, tenantId, batchId);
-    if (!batch) invalid('Batch not found.');
+    // Another academy's batch (or an unknown id) is not found, as everywhere else (QA E2E-11: it was a 400)
+    if (!batch) throw Object.assign(new Error('Batch not found.'), { code: 'P0002' });
     const previous = batch.instructor_user_id;
     if (previous === userId) return { previous, changed: false, batch };
     // Who taught a closed batch stays on record: it is neither changed nor removed (QA-A-20)

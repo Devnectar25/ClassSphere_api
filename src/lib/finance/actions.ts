@@ -5,6 +5,7 @@ import { academyToday } from '@/lib/billing/course-period';
 import { writeAudit, type Queryable } from '@/lib/billing/credit-ledger';
 import { emitNotification, notifyGuardians } from '@/lib/notifications/service';
 import { academySignInUrl, isEmailConfigured, sendMail } from '@/lib/mailer';
+import { academyBrand, brandedEmail, emailDate, emailMoney, type AcademyBrand } from '@/lib/academy-email';
 import { expenseInScope } from '@/lib/finance/expenses';
 import { financeSchema, needsFinanceUpdate } from '@/lib/finance/schema';
 
@@ -138,6 +139,14 @@ export async function decideExpense(context: RequestContext, body: Record<string
     if (current.is_void) throw fail('A voided expense cannot be approved or rejected.', 409);
     if (current.approval_status !== 'pending') throw fail(`This expense is already ${current.approval_status}.`, 409);
     if (current.created_by === context.actorId && !isAdmin(context)) throw fail('An expense needs a second person to approve it: ask an academy admin or another Finance user.', 403);
+    // Whoever changed the expense counts as its author too: editing a colleague's 800 to 80,000 and approving it alone
+    // bypassed the second person (QA O-2). Every edit is in the audit log with its author.
+    if (!isAdmin(context)) {
+        const [edited] = await query<{ found: number }>(
+            `SELECT 1 AS found FROM audit.compliance_logs WHERE tenant_id = $1 AND entity_type = 'expense' AND entity_id = $2 AND action = 'expense.updated' AND actor_id = $3 LIMIT 1`,
+            [context.tenantId, current.expense_id, context.actorId]);
+        if (edited) throw fail('You changed this expense, so a second person must approve it: ask an academy admin or another Finance user.', 403);
+    }
     await withTransaction(async tx => {
         await tx.query(
             `UPDATE billing.expenses SET approval_status = $2, approved_by = $3, approved_at = clock_timestamp(), rejection_reason = $4, updated_at = clock_timestamp()
@@ -205,7 +214,53 @@ async function invoiceFor(context: RequestContext, invoiceId: string) {
     return inv;
 }
 
-/** Emails an invoice summary to the student's guardians (their email on the guardian record). */
+type InvoiceRow = Awaited<ReturnType<typeof invoiceFor>>;
+
+/** The invoice email in the academy's branded layout: amount due, invoice details, itemised lines and a "Pay" button. */
+async function invoiceEmailHtml(brand: AcademyBrand, inv: InvoiceRow, items: Array<{ description: string; amount: string }>, parent: string, signIn: string, today: string) {
+    const balance = Number(inv.balance), paid = Number(inv.paid), total = Number(inv.total);
+    const settled = balance <= 0;
+    const overdue = !settled && inv.due_date < today;
+    const status = settled ? 'Paid' : overdue ? 'Overdue' : paid > 0 ? 'Partly paid' : 'Due';
+    const statusColor = settled ? '#166534' : overdue ? '#991B1B' : '#92400E';
+    const statusBg = settled ? '#DCFCE7' : overdue ? '#FEE2E2' : '#FEF3C7';
+    const lines = items.length ? items : [{ description: inv.designation, amount: inv.total }];
+    const lineTotal = lines.reduce((s, l) => s + Number(l.amount), 0);
+    return brandedEmail({
+        brand,
+        badge: 'Invoice',
+        preheader: `Invoice ${inv.invoice_number} for ${inv.student}: ${settled ? 'paid' : emailMoney(balance, inv.currency) + ' due ' + emailDate(inv.due_date)}`,
+        greeting: `Dear ${parent || 'Parent'},`,
+        paragraphs: [`Please find below the invoice from ${inv.org_name} for ${inv.student}.`],
+        highlight: settled
+            ? { label: 'Invoice total', value: emailMoney(total, inv.currency), caption: 'Fully paid. Thank you!' }
+            : { label: overdue ? 'Amount overdue' : 'Amount due', value: emailMoney(balance, inv.currency), caption: `${overdue ? 'Was due on' : 'Due by'} ${emailDate(inv.due_date)}` },
+        rows: [
+            { label: 'Invoice no.', value: inv.invoice_number, strong: true },
+            { label: 'Student', value: inv.student },
+            { label: 'For', value: inv.designation },
+            { label: 'Due date', value: emailDate(inv.due_date) },
+            { label: 'Status', value: `<span style="display:inline-block;padding:2px 10px;border-radius:999px;background:${statusBg};color:${statusColor};font-size:12px;font-weight:700;">${status}</span>`, html: true },
+        ],
+        items: {
+            heading: 'Description', amountHeading: 'Amount',
+            lines: lines.map(l => ({ label: l.description, amount: emailMoney(l.amount, inv.currency) })),
+            totals: [
+                // Discounts and other adjustments are already in the invoice total; show them when the lines differ from it
+                ...(Math.abs(lineTotal - total) >= 0.01 ? [{ label: 'Adjustments', amount: emailMoney(total - lineTotal, inv.currency) }] : []),
+                { label: 'Total', amount: emailMoney(total, inv.currency), strong: true },
+                { label: 'Paid', amount: emailMoney(paid, inv.currency) },
+                { label: 'Balance due', amount: emailMoney(Math.max(balance, 0), inv.currency), strong: true },
+            ],
+        },
+        button: signIn ? { label: settled ? 'View in the Parent Portal' : 'Pay in the Parent Portal', url: signIn } : undefined,
+        showButtonLink: Boolean(signIn),
+        notice: overdue ? { tone: 'danger', text: 'This invoice is past its due date. If you have already paid, please ignore this email or share the payment reference with the academy.' } : undefined,
+        closing: ['Regards,', inv.org_name],
+    });
+}
+
+/** Emails the invoice to the student's guardians (their email on the guardian record), in the academy's branded layout. */
 export async function emailInvoice(context: RequestContext, body: Record<string, unknown>) {
     const inv = await invoiceFor(context, v.uuid(body.invoiceId, 'Invoice') as string);
     if (inv.status === 'void') throw fail('A cancelled invoice cannot be emailed.', 409);
@@ -217,10 +272,19 @@ export async function emailInvoice(context: RequestContext, body: Record<string,
          WHERE l.tenant_id = $1 AND l.student_id = $2 AND g.email IS NOT NULL AND g.email <> ''`, [context.tenantId, inv.student_id]);
     if (guardians.length === 0) throw fail('No parent of this student has an email address.', 409);
     if (!isEmailConfigured()) throw fail('Sending email is not set up for this server yet. Download the PDF and share it instead.', 503);
+    const brand: AcademyBrand = (await academyBrand(context.tenantId)) ?? { name: inv.org_name };
+    const items = await query<{ description: string; amount: string }>(
+        `SELECT description, amount::text FROM billing.invoice_items WHERE tenant_id = $1 AND invoice_id = $2 ORDER BY created_at, item_id`,
+        [context.tenantId, inv.invoice_id]);
+    const signIn = portalUrl ? academySignInUrl(portalUrl, inv.slug) : '';
+    const today = await academyToday({ query }, context.tenantId);
     for (const g of guardians) {
+        const { html, attachments } = await invoiceEmailHtml(brand, inv, items, g.name, signIn, today);
         await sendMail({
             to: g.email,
             subject: `${inv.org_name}: invoice ${inv.invoice_number} for ${inv.student}`,
+            html,
+            attachments,
             text: [
                 `Dear ${g.name},`, '',
                 `Here is the invoice from ${inv.org_name} for ${inv.student}.`, '',
@@ -230,7 +294,8 @@ export async function emailInvoice(context: RequestContext, body: Record<string,
                 `Total       : ${inv.currency} ${money(Number(inv.total))}`,
                 `Paid        : ${inv.currency} ${money(Number(inv.paid))}`,
                 `Outstanding : ${inv.currency} ${money(Number(inv.balance))}`,
-                ...(portalUrl ? ['', `Pay or download it in the parent portal: ${academySignInUrl(portalUrl, inv.slug)}`] : []),
+                ...(items.length ? ['', ...items.map(i => `  ${i.description}: ${inv.currency} ${money(Number(i.amount))}`)] : []),
+                ...(signIn ? ['', `Pay or download it in the parent portal: ${signIn}`] : []),
                 '', `Regards,`, inv.org_name,
             ].join('\n'),
         });
@@ -258,6 +323,9 @@ export async function sendReminders(context: RequestContext, body: Record<string
            AND ($5::text IS NULL OR ($5 = 'overdue' AND i.due_date < $3::date) OR ($5 = 'due_soon' AND i.due_date BETWEEN $3::date AND $3::date + 7))
          ORDER BY i.due_date LIMIT 200`, [context.tenantId, context.branchId, today, ids, kind]);
     const emailing = body.email === true && isEmailConfigured();
+    const portalUrl = v.text(body.portalUrl, 'Portal URL', { max: 300, optional: true });
+    if (portalUrl && !/^https?:\/\/\S+$/i.test(portalUrl)) v.invalid('Portal URL must be an http(s) address.');
+    const brand = emailing ? await academyBrand(context.tenantId) : null;
     let notified = 0, emailed = 0;
     for (const r of rows) {
         const message = r.overdue
@@ -270,11 +338,25 @@ export async function sendReminders(context: RequestContext, body: Record<string
         });
         if (id) notified++;
         if (emailing) {
-            const to = await query<{ email: string }>(
-                `SELECT DISTINCT lower(g.email) AS email FROM academics.student_guardian_links l JOIN academics.guardians g ON g.guardian_id = l.guardian_id
+            const to = await query<{ email: string; name: string }>(
+                `SELECT DISTINCT lower(g.email) AS email, btrim(g.first_name || ' ' || g.last_name) AS name FROM academics.student_guardian_links l JOIN academics.guardians g ON g.guardian_id = l.guardian_id
                  WHERE l.tenant_id = $1 AND l.student_id = $2 AND g.email IS NOT NULL AND g.email <> ''`, [context.tenantId, r.student_id]);
             for (const t of to) {
-                await sendMail({ to: t.email, subject: `${r.org_name}: fee reminder ${r.invoice_number}`, text: `${message}\n\nRegards,\n${r.org_name}` });
+                const { html, attachments } = await brandedEmail({
+                    brand: brand ?? { name: r.org_name },
+                    badge: r.overdue ? 'Fee overdue' : 'Fee reminder',
+                    preheader: message,
+                    greeting: `Dear ${t.name || 'Parent'},`,
+                    paragraphs: [r.overdue
+                        ? `This is a reminder that ${r.student}'s fee is overdue. Please pay it at the earliest.`
+                        : `This is a friendly reminder that ${r.student}'s fee is due soon.`],
+                    highlight: { label: 'Amount due', value: emailMoney(r.balance, r.currency), caption: `${r.overdue ? 'Was due on' : 'Due on'} ${emailDate(r.due_date)}` },
+                    rows: [{ label: 'Student', value: r.student }, { label: 'Invoice', value: r.invoice_number }, { label: 'Due date', value: emailDate(r.due_date) }],
+                    button: portalUrl ? { label: 'Pay in the Parent Portal', url: academySignInUrl(portalUrl, brand?.slug) } : undefined,
+                    notice: r.overdue ? { tone: 'danger', text: 'If you have already paid, please ignore this email or share the payment reference with the academy.' } : undefined,
+                    closing: ['Regards,', r.org_name],
+                });
+                await sendMail({ to: t.email, subject: `${r.org_name}: ${r.overdue ? 'fee overdue' : 'fee reminder'} ${r.invoice_number}`, text: `${message}\n\nRegards,\n${r.org_name}`, html, attachments });
                 emailed++;
             }
         }

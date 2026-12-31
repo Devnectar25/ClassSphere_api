@@ -28,7 +28,7 @@ const r2 = (n: unknown) => Math.round(Number(n ?? 0) * 100) / 100;
 export const financialYearOf = (day: string) => { const [y, m] = day.split('-').map(Number); return m >= 4 ? y : y - 1; };
 export const fyLabel = (start: number) => `${start}-${String((start + 1) % 100).padStart(2, '0')}`;
 
-/** `fy=2026-27`, or `from` + `to` (YYYY-MM-DD, at most 5 years), else this financial year up to today. */
+/** `fy=2026-27`, or `from` + `to` (YYYY-MM-DD, at most 5 years), else the whole current financial year (April–March). */
 export async function readPeriod(tenantId: string, sp: URLSearchParams): Promise<Period> {
     const today = await academyToday({ query }, tenantId);
     const fy = sp.get('fy');
@@ -46,7 +46,10 @@ export async function readPeriod(tenantId: string, sp: URLSearchParams): Promise
         if ((Date.parse(to) - Date.parse(from)) / 86400000 > 5 * 366) invalid('Choose a date range of at most 5 years.');
         return { from, to, today };
     }
-    return { from: `${financialYearOf(today)}-04-01`, to: today, today };
+    // No period chosen: the whole current financial year (April–March), as the Finance page asks for, so fees due later
+    // in the year are listed too (they used to stop at today)
+    const start = Number(financialYearOf(today));
+    return { from: `${start}-04-01`, to: `${start + 1}-03-31`, today };
 }
 
 /** Where an invoice's money comes from: its charge key (one-off charges) or its enrollment (program / course fees). */

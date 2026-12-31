@@ -97,7 +97,7 @@ describe('recitals', () => {
         await must(call('events', 'PUT', admin, { body: { eventId, action: 'participants', participants: [{ studentId: S.Aarav }, { studentId: S.Diya }] } }));
         const [inv] = await invoicesOf(S.Aarav);
         assert.equal(Number(inv.total_amount), 500);
-        assert.equal(inv.designation, 'Recital Entry: Winter Recital');
+        assert.equal(inv.designation, 'Performance Entry: Winter Recital');
         assert.equal(inv.status, 'pending');
         // Saving the same list again does not bill twice
         await must(call('events', 'PUT', admin, { body: { eventId, action: 'participants', participants: [{ studentId: S.Aarav }, { studentId: S.Diya }] } }));
@@ -106,7 +106,7 @@ describe('recitals', () => {
         assert.equal((await invoicesOf(S.Aarav))[0].status, 'void');
 
         // Music wording in the messages (QA BUG-C08 / C16)
-        await fails(call('events', 'PUT', admin, { body: { eventId, action: 'participants', participants: [{ studentId: S.Diya }, { studentId: S.Vivaan }] } }), 400, /^Only learners of /);
+        await fails(call('events', 'PUT', admin, { body: { eventId, action: 'participants', participants: [{ studentId: S.Diya }, { studentId: S.Vivaan }] } }), 400, /^Only students of /);
         await fails(call('events', 'POST', admin, { body: { kind: 'recital', title: 'Long one', eventDate: day(5), discipline: 'x'.repeat(81) } }), 400, /^Discipline must be at most 80/);
         await fails(call('events', 'POST', admin, { body: { kind: 'recital', title: 'Costly one', eventDate: day(5), entryFee: -1 } }), 400, /between 0 and 10,00,000/);
 
@@ -174,7 +174,7 @@ describe('instrument rental', () => {
         // A Main Studio instrument goes only to Main Studio learners
         await fails(call('inventory', 'POST', admin, { body: { action: 'issue', itemId, studentId: S.Vivaan } }), 400, /not in this branch/);
         await fails(call('inventory', 'POST', admin, { body: { action: 'issue', itemId, studentId: S.Diya, rentalFee: -5 } }), 400, /Rental charge/);
-        await fails(call('inventory', 'POST', admin, { body: { action: 'issue', itemId, staffUserId: instructor.id, rentalFee: 100 } }), 400, /only be billed to a learner/);
+        await fails(call('inventory', 'POST', admin, { body: { action: 'issue', itemId, staffUserId: instructor.id, rentalFee: 100 } }), 400, /only be billed to a student/);
         const issue = await must(call('inventory', 'POST', admin, { body: { action: 'issue', itemId, studentId: S.Diya, rentalFee: 750, dueOn: day(30) } }));
         assert.ok(issue.invoiceId);
         const inv = (await invoicesOf(S.Diya)).find(i => i.idempotency_key === `rental-${issue.issueId}`);

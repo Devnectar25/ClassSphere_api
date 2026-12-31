@@ -56,10 +56,14 @@ async function wardActivities(tenantId: string, wardIds: string[]) {
                          WHEN end_date <= $3::date + 7 THEN 'expiring' ELSE 'active' END AS status,
                     amount::text, (end_date - $3::date) AS days_left, to_jsonb(m) ->> 'payment_status' AS payment_status, to_jsonb(m) ->> 'payment_method' AS payment_method
              FROM activities.memberships m WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) ORDER BY end_date DESC`, [tenantId, wardIds, today]),
-        query<{ student_id: string; title: string; kind: string; assessed_on: string; overall_score: string | null; current_level: string | null; result: string; scores: unknown }>(
-            `SELECT student_id, title, kind, assessed_on::text, overall_score::text, current_level, result, scores
-             FROM activities.assessments WHERE tenant_id = $1 AND student_id = ANY($2::uuid[])
-             ORDER BY assessed_on DESC LIMIT 200`, [tenantId, wardIds]), // every kind: grade exams and practice reviews too (QA BUG-C01)
+        // The instructor's written feedback (remarks) and the next grade reach the parent too (QA E2E-2)
+        query<{ student_id: string; title: string; kind: string; assessed_on: string; overall_score: string | null; current_level: string | null; target_level: string | null;
+            result: string; scores: unknown; remarks: string | null; assessor: string | null }>(
+            `SELECT a.student_id, a.title, a.kind, a.assessed_on::text, a.overall_score::text, a.current_level, a.target_level, a.result, a.scores,
+                    NULLIF(btrim(a.remarks), '') AS remarks, u.full_name AS assessor
+             FROM activities.assessments a LEFT JOIN identity_app.users u ON u.user_id = a.assessor_user_id
+             WHERE a.tenant_id = $1 AND a.student_id = ANY($2::uuid[])
+             ORDER BY a.assessed_on DESC, a.created_at DESC LIMIT 200`, [tenantId, wardIds]), // every kind: grade exams and practice reviews too (QA BUG-C01)
         query<{ student_id: string; name: string; quantity: number; issued_on: string; due_on: string | null }>(
             `SELECT x.student_id, i.name, x.quantity, x.issued_on::text, x.due_on::text
              FROM activities.inventory_issues x JOIN activities.inventory_items i ON i.item_id = x.item_id
@@ -72,7 +76,7 @@ async function wardActivities(tenantId: string, wardIds: string[]) {
         teamName: r.team_name, homeAway: r.home_away, entryStatus: r.entry_status,
     });
     for (const r of memberships) get(r.student_id).memberships.push({ planName: r.plan_name, startDate: r.start_date, endDate: r.end_date, status: r.status, amount: Number(r.amount), daysLeft: r.days_left, paymentStatus: r.payment_status, paymentMethod: r.payment_method });
-    for (const r of assessments) get(r.student_id).assessments.push({ kind: r.kind, title: r.title, date: r.assessed_on, overallScore: r.overall_score === null ? null : Number(r.overall_score), level: r.current_level, result: r.result, scores: r.scores });
+    for (const r of assessments) get(r.student_id).assessments.push({ kind: r.kind, title: r.title, date: r.assessed_on, overallScore: r.overall_score === null ? null : Number(r.overall_score), level: r.current_level, targetLevel: r.target_level, result: r.result, scores: r.scores, remarks: r.remarks, assessor: r.assessor });
     for (const r of equipment) get(r.student_id).equipment.push({ name: r.name, quantity: r.quantity, issuedOn: r.issued_on, dueOn: r.due_on });
     return out;
 }
@@ -492,6 +496,12 @@ export async function GET(req: NextRequest) {
              WHERE ar.tenant_id = $1 AND ar.student_id = ANY($2::uuid[]) AND ar.session_date >= $3::date - 366
              ORDER BY ar.session_date, b.name`, [context.tenantId, wardIds, await academyToday({ query }, context.tenantId)]);
         const portalToday = await academyToday({ query }, context.tenantId);
+        // Attendance rate over all sessions: an excused (approved) absence is left out instead of counting as missed, and a
+        // half day counts half, the same rule as the staff panel (QA DQ-4)
+        const rateRows = wardIds.length === 0 ? [] : await query<{ student_id: string; counted: number; attended: string }>(
+            `SELECT student_id, count(*) FILTER (WHERE status NOT IN ('excused', 'on_leave'))::int AS counted,
+                    COALESCE(sum(CASE WHEN status IN ('present', 'late') THEN 1 WHEN status = 'half_day' THEN 0.5 ELSE 0 END), 0)::text AS attended
+             FROM academics.attendance_records WHERE tenant_id = $1 AND student_id = ANY($2::uuid[]) GROUP BY student_id`, [context.tenantId, wardIds]);
         // Classes from the 1st of this month to the end of next month, for the timetable's month view (the other views
         // show today onwards)
         const [ty, tm] = portalToday.split('-').map(Number);
@@ -506,6 +516,8 @@ export async function GET(req: NextRequest) {
             w.profile = profiles.get(ward.id) ?? null;
             w.sessions = sessions.get(ward.id) ?? [];
             w.refunds = refunds.get(ward.id) ?? [];
+            const rate = rateRows.find(r => r.student_id === ward.id);
+            if (rate) (ward as unknown as Record<string, unknown>).attendanceRate = rate.counted > 0 ? Math.round((Number(rate.attended) / rate.counted) * 100) : 100;
             (ward as unknown as Record<string, unknown>).attendanceLog = attendanceRows
                 .filter(r => r.student_id === ward.id).map(r => ({ date: r.date.slice(0, 10), batch: r.batch, status: r.status, remarks: r.remarks }));
             (ward as unknown as Record<string, unknown>).activities = activities.get(ward.id) ?? EMPTY_ACTIVITIES;
@@ -885,12 +897,21 @@ export async function POST(req: NextRequest) {
                         await writeAudit(tx, { tenantId: context.tenantId, actorId: context.actorId, action: 'portal.absence_withdrawn', entityType: 'student', entityId: ward.id, details: { requestGroupId: id, dates: rows.map(r => r.absence_date) } });
                         return rows.length;
                     });
-                    await emitNotification({
-                        tenantId: context.tenantId, module: 'attendance', eventType: 'absence.withdrawn',
-                        title: 'Absence request withdrawn', message: `${household.guardianName} withdrew the absence request for ${ward.preferredName} (${removed} day${removed === 1 ? '' : 's'}).`,
-                        entityType: 'student', entityId: ward.id, link: '/dashboard/advisory-requests', createdBy: context.actorId,
-                        branchId: await studentBranch(context.tenantId, ward.id),
-                    });
+                    // The same people who were told about the request: the child's instructors and the academy's managers (QA E2E-7)
+                    const coaches = await query<{ instructor_user_id: string }>(
+                        `SELECT DISTINCT b.instructor_user_id FROM academics.enrollments e
+                         JOIN academics.batches b ON b.tenant_id = e.tenant_id AND b.batch_id = e.batch_id
+                         WHERE e.tenant_id = $1 AND e.student_id = $2 AND e.status IN ('enrolled', 'confirmed', 'active', 'approved') AND b.instructor_user_id IS NOT NULL`,
+                        [context.tenantId, ward.id]);
+                    const told = [...new Set([...coaches.map(c => c.instructor_user_id), ...await academyManagerIds(context.tenantId, await studentBranch(context.tenantId, ward.id))])];
+                    if (told.length > 0) {
+                        await emitNotification({
+                            tenantId: context.tenantId, module: 'attendance', eventType: 'absence.withdrawn',
+                            title: 'Absence request withdrawn', message: `${household.guardianName} withdrew the absence request for ${ward.preferredName} (${removed} day${removed === 1 ? '' : 's'}).`,
+                            entityType: 'absence_request', entityId: id, link: '/dashboard/advisory-requests', createdBy: context.actorId,
+                            recipientUserIds: told,
+                        });
+                    }
                     return ok(context, { cancelled: true, message: 'Absence request withdrawn.' });
                 }
                 return problem(context, req, 400, 'Validation Error', 'kind must be absence or advisory.');

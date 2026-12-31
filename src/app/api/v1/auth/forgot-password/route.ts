@@ -5,6 +5,7 @@ import { createProblemDetailsResponse } from '@/lib/api/problem-details';
 import { accountLabel, findUsers } from '@/lib/api/session';
 import { clientIp, hit, tooMany } from '@/lib/api/rate-limit';
 import { isEmailConfigured, sendMail } from '@/lib/mailer';
+import { academyBrand, brandedEmail, CLASSSPHERE_BRAND } from '@/lib/academy-email';
 
 const OTP_TTL_SECONDS = 5 * 60;
 const WINDOW_MS = 15 * 60 * 1000;
@@ -58,9 +59,28 @@ export async function POST(req: NextRequest) {
         // The code goes only to the account's own email address. It is never part of this response: whoever can read
         // the response could otherwise reset any account (QA F7-01).
         if (deliverable && user?.email && isEmailConfigured() && !DEMO_OTP) {
+            // The academy's branding when every sign-in of this address belongs to one academy; ClassSphere's otherwise
+            const tenants = [...new Set(group.flatMap(u => u.memberships.map(m => m.tenantId)))];
+            const brand = (tenants.length === 1 && !group.some(u => u.isPlatformAdmin) ? await academyBrand(tenants[0]).catch(() => null) : null) ?? CLASSSPHERE_BRAND;
+            const minutes = OTP_TTL_SECONDS / 60;
+            const { html, attachments } = await brandedEmail({
+                brand,
+                badge: 'Password reset',
+                preheader: `Your password reset code is ${otp}`,
+                greeting: `Hi ${user.fullName || 'there'},`,
+                paragraphs: ['We received a request to reset your password. Enter this code on the reset page to choose a new password.'],
+                highlight: { label: 'Your reset code', value: otp, caption: `This code expires in ${minutes} minutes.`, monospace: true },
+                rows: group.length > 1
+                    ? group.map((u, i) => ({ label: `Sign-in ${i + 1}`, value: accountLabel(u) }))
+                    : undefined,
+                ...(group.length > 1 ? { closing: ['This email has a separate sign-in for each of the places above, each with its own password. After entering the code you choose which one to reset; the others keep their passwords.'] } : {}),
+                notice: { tone: 'info', title: 'Didn\'t ask for this?', text: 'Ignore this email: your password stays the same. Never share this code with anyone, including academy staff.' },
+            }).catch(() => ({ html: undefined, attachments: undefined }));
             await sendMail({
                 to: user.email,
-                subject: 'Your ClassSphere password reset code',
+                subject: brand === CLASSSPHERE_BRAND ? 'Your ClassSphere password reset code' : `Your ${brand.name} password reset code`,
+                html,
+                attachments,
                 text: [`Your password reset code is ${otp}.`, '', `It expires in ${OTP_TTL_SECONDS / 60} minutes.`,
                     ...(group.length > 1
                         ? ['', 'This email has a separate sign-in for each of these, each with its own password:',

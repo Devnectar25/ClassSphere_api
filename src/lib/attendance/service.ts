@@ -70,7 +70,9 @@ export function summarizeCounts(statuses: Array<string | null | undefined>) {
     const totalMembers = statuses.length;
     const marked = totalMembers - notMarked;
     const weightedAttended = present + late + halfDay * 0.5;
-    const percentage = marked > 0 ? Math.round((weightedAttended / marked) * 100) : 0;
+    // An excused (approved) absence is neither attended nor missed: it is left out of the rate (QA DQ-4)
+    const counted = marked - onLeave;
+    const percentage = counted > 0 ? Math.round((weightedAttended / counted) * 100) : 0;
 
     return {
         totalMembers,
@@ -263,7 +265,7 @@ export async function getStudentDaily(
         studentIds.length > 0
             ? await query<{ student_id: string; marked: number; weighted: string }>(
                   `SELECT student_id,
-                          COUNT(*)::int AS marked,
+                          COUNT(*) FILTER (WHERE status NOT IN ('excused', 'on_leave'))::int AS marked,
                           COALESCE(SUM(CASE WHEN status IN ('present','late') THEN 1 WHEN status = 'half_day' THEN 0.5 ELSE 0 END), 0)::text AS weighted
                    FROM academics.attendance_records
                    WHERE tenant_id = $1 AND student_id = ANY($2::uuid[])
@@ -670,7 +672,7 @@ export async function getStaffDaily(
     );
 
     const rates = await query<{ user_id: string; total: string; weighted: string }>(
-        `SELECT user_id, COUNT(*)::text AS total,
+        `SELECT user_id, COUNT(*) FILTER (WHERE status NOT IN ('excused', 'on_leave'))::text AS total,
                 COALESCE(SUM(CASE WHEN status IN ('present','late') THEN 1 WHEN status = 'half_day' THEN 0.5 ELSE 0 END), 0)::text AS weighted
          FROM tenant.staff_attendance_records
          WHERE tenant_id = $1

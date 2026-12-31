@@ -535,7 +535,9 @@ export async function GET(req: NextRequest) {
     const batchParam = searchParams.get('batchId');
     const effectiveBatch = (batchParam && batchParam !== 'all') ? batchParam : null;
 
-    const installmentFilter = ['paid', '1', '2', '3plus'].includes(searchParams.get('installments') ?? '') ? searchParams.get('installments')! : null;
+    // Fee status and installments are billing data: roles without billing.read (instructors) do not get them (QA E2E-13)
+    const seesFees = context.isPlatformAdmin || can(context.actorRole, 'billing.read');
+    const installmentFilter = seesFees && ['paid', '1', '2', '3plus'].includes(searchParams.get('installments') ?? '') ? searchParams.get('installments')! : null;
 
     try {
         const allowed = await studentIdsInScope(context);
@@ -559,10 +561,13 @@ export async function GET(req: NextRequest) {
                 `SELECT e.student_id, string_agg(DISTINCT b.name, ', ' ORDER BY b.name) AS names FROM academics.enrollments e JOIN academics.batches b ON b.batch_id = e.batch_id
                  WHERE e.tenant_id = $1 AND e.student_id = ANY($2::uuid[]) AND e.batch_id = ANY($3::uuid[]) AND e.status IN ('enrolled', 'confirmed', 'active', 'approved') GROUP BY e.student_id`,
                 [context.tenantId, page.map(s => s.studentId), scope.batchIds])).map(r => [r.student_id, r.names]));
-            const summaries = all ?? await installmentSummaries(context.tenantId, page.map(s => s.studentId), ownInvoices);
-            const res = ok(context, {
-                total: listed.length, limit, offset, statusCounts, students: page.map(s => ({ ...s, batches: names.get(s.studentId) ?? null, installments: summaries.get(s.studentId) ?? null })),
-            }) as NextResponse;
+            const summaries = all ?? (seesFees ? await installmentSummaries(context.tenantId, page.map(s => s.studentId), ownInvoices) : new Map());
+            const rows = page.map(s => {
+                const row: Record<string, unknown> = { ...s, batches: names.get(s.studentId) ?? null, installments: summaries.get(s.studentId) ?? null };
+                if (!seesFees) { delete row.feeStatus; delete row.feeAmount; delete row.installments; }
+                return row;
+            });
+            const res = ok(context, { total: listed.length, limit, offset, statusCounts, students: rows }) as NextResponse;
             res.headers.set('X-Total-Count', String(listed.length));
             return res;
         }
@@ -695,7 +700,7 @@ export async function POST(req: NextRequest) {
                 return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' does not belong to the selected branch.`);
             }
             if (CLOSED_BATCH.includes(String(batch.status ?? '').toLowerCase())) {
-                return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' is ${batch.status}; it no longer takes new learners.`);
+                return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' is ${batch.status}; it no longer takes new students.`);
             }
 
             // A batch that has already started cannot be joined before its start (an upcoming batch may be joined ahead)
@@ -1381,7 +1386,7 @@ export async function POST(req: NextRequest) {
             if (!batch) return problem(context, req, 404, 'Not Found', 'Selected batch does not exist.');
             // Same seat and status rules as action=add-course (QA-A-04)
             if (CLOSED_BATCH.includes(String(batch.status ?? '').toLowerCase())) {
-                return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' is ${batch.status}; it no longer takes new learners.`);
+                return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' is ${batch.status}; it no longer takes new students.`);
             }
             const capacity = Number(batch.capacity) || 25;
             if (capacity > 0 && batch.enrolled >= capacity) {
@@ -2024,7 +2029,7 @@ export async function PUT(req: NextRequest) {
                     return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' does not belong to the student's branch.`);
                 }
                 if (CLOSED_BATCH.includes(String(batch.status ?? '').toLowerCase())) { // (QA-A-04)
-                    return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' is ${batch.status}; it no longer takes new learners.`);
+                    return problem(context, req, 400, 'Validation Error', `Batch '${batch.name}' is ${batch.status}; it no longer takes new students.`);
                 }
                 const capacity = Number(batch.capacity) || 25;
                 if (capacity > 0 && batch.enrolled >= capacity) {

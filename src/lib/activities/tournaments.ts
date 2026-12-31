@@ -339,6 +339,8 @@ export async function ensureEntryInvoice(db: Db, tenantId: string, t: Tournament
                                        due_date, status, designation, idempotency_key)
          VALUES ($1, $2, $3, $4, $5, $5, 0, $5, $6, 'pending', $7, $8) RETURNING invoice_id`,
         [tenantId, `INV-${yyyymm}-${String(seq).padStart(4, '0')}`, studentId, period, t.entryFee, due, designation, key]);
+    // Not part of the course fee: the insert trigger (019) would link it to the learner's only course (QA E2E-4)
+    await db.query(`UPDATE billing.invoices SET enrollment_id = NULL WHERE tenant_id = $1 AND invoice_id = $2`, [tenantId, inv.invoice_id]);
     await db.query(`INSERT INTO billing.invoice_items (tenant_id, invoice_id, item_type, description, amount) VALUES ($1, $2, 'fee_head', $3, $4)`,
         [tenantId, inv.invoice_id, designation, t.entryFee]);
     return inv.invoice_id;

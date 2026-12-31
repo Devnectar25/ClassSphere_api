@@ -70,6 +70,9 @@ export async function GET(req: NextRequest) {
         if (!context.isPlatformAdmin && !can(context.actorRole, 'settings.write')) {
             const w = workspace as Record<string, unknown>;
             delete w.subscription; delete w.entitlements; delete w.seats;
+            // Platform-review fields of the academy record are not for teachers, front desk or parents either (QA E2E-6)
+            const org = w.organization as Record<string, unknown> | undefined;
+            if (org) for (const k of ['documents', 'commissionRate', 'rejectionReason', 'suspendedAt', 'suspendedBy', 'verificationStatus']) delete org[k];
             if (context.actorRole === 'Guardian' && Array.isArray(workspace.branches)) {
                 workspace.branches = workspace.branches.map(b => {
                     const { branchId, name, code, address, phone, city } = b as Record<string, unknown> & { branchId: string };

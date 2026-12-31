@@ -4,7 +4,7 @@ import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { invoiceIdsInScope, requireStudentInScope } from '@/lib/api/scope';
 import { writeAudit } from '@/lib/billing/credit-ledger';
-import { emitNotification } from '@/lib/notifications/service';
+import { emitNotification, notifyGuardians } from '@/lib/notifications/service';
 import * as v from '@/lib/api/validate';
 
 /** How far ahead a billing cycle may be run: one month, so invoices are not raised for periods that have not started. */
@@ -124,8 +124,23 @@ export async function POST(req: NextRequest) {
         if (done?.n && done.key !== context.idempotencyKey) {
             return problem(context, req, 409, 'Conflict', `The billing cycle for ${cycleDate.slice(0, 7)} has already been run (${done.n} invoices). Void those invoices first to run it again.`);
         }
+        const [{ started }] = await query<{ started: string }>(`SELECT clock_timestamp()::text AS started`);
         const result = await callFn<{ invoicesCreated?: number }>('billing.fn_invoice_generate_cycle',
             context.tenantId, cycleDate, context.actorId, context.idempotencyKey);
+        // Each family hears about its own new monthly invoice (QA DQ-5); a replayed request created nothing new and tells no one
+        const created = await query<{ invoice_id: string; student_id: string; total: string; due: string; period: string; currency: string }>(
+            `SELECT i.invoice_id, i.student_id, i.total_amount::text AS total, i.due_date::text AS due, i.billing_period AS period, o.currency
+             FROM billing.invoices i JOIN tenant.organizations o ON o.tenant_id = i.tenant_id
+             WHERE i.tenant_id = $1 AND i.invoice_number LIKE $2 AND i.created_at >= $3::timestamptz AND i.designation LIKE '% Tuition — %'`,
+            [context.tenantId, `${prefix}%`, started]);
+        for (const inv of created) {
+            const amount = `${inv.currency === 'INR' ? '₹' : `${inv.currency} `}${Number(inv.total).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+            await notifyGuardians({
+                tenantId: context.tenantId, studentIds: [inv.student_id], page: 'fees', module: 'invoices', eventType: 'invoice.created.parent',
+                title: 'New fee invoice', message: `A new invoice of ${amount} for your child's ${inv.period} fees is ready, due on ${inv.due}. You can pay it in Fees & Payments.`,
+                entityType: 'invoice', entityId: inv.invoice_id, createdBy: context.actorId, dedupeKey: `parent:invoice-created:${inv.invoice_id}`,
+            });
+        }
         await emitNotification({
             tenantId: context.tenantId,
             branchId: context.restrictedBranchId ?? context.branchId,

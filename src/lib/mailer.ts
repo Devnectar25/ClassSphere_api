@@ -1,7 +1,8 @@
 import nodemailer from 'nodemailer';
 
 /**
- * Outgoing email (plain text only). Configured in the backend .env with SMTP_HOST, SMTP_PORT (default 587),
+ * Outgoing email: a plain-text body plus, for mail to parents and staff, the academy's branded HTML layout
+ * (lib/academy-email.ts). Configured in the backend .env with SMTP_HOST, SMTP_PORT (default 587),
  * SMTP_SECURE (true for implicit TLS; defaults to port 465), SMTP_USER, SMTP_PASS and SMTP_FROM (or MAIL_FROM).
  * Callers check isEmailConfigured() and tell the user when it is not.
  */

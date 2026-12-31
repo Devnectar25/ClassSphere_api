@@ -7,6 +7,7 @@ import { requireStudentInScope } from '@/lib/api/scope';
 import { branchForWrite, readObject, requireRecordInScope, scopeActivityRows } from '@/lib/activities/scope';
 import { requireKindInAcademy, requireRecordKindInAcademy } from '@/lib/activities/academy-type';
 import { raiseChargeInvoice } from '@/lib/billing/charge-invoice';
+import { notifyGuardians } from '@/lib/notifications/service';
 import { invalid } from '@/lib/api/validate';
 
 const KINDS = ['equipment', 'uniform', 'costume', 'instrument', 'kit'];
@@ -63,7 +64,7 @@ export async function POST(req: NextRequest) {
             await requireRecordKindInAcademy(context, 'item', body.itemId);
             if (!body.studentId === !body.staffUserId) return problem(context, req, 400, 'Validation Error', 'Choose who receives the item.');
             const charge = rentalCharge(body);
-            if (charge > 0 && !body.studentId) return problem(context, req, 400, 'Validation Error', 'A rental charge can only be billed to a learner.');
+            if (charge > 0 && !body.studentId) return problem(context, req, 400, 'Validation Error', 'A rental charge can only be billed to a student.');
             if (body.studentId) {
                 await requireStudentInScope(context, body.studentId);
                 // An item of one branch goes only to that branch's learners, as for staff (QA BUG-C12)
@@ -73,7 +74,7 @@ export async function POST(req: NextRequest) {
                      JOIN academics.students s ON s.tenant_id = i.tenant_id AND s.student_id = $3::uuid
                      WHERE i.tenant_id = $1 AND i.item_id = $2::uuid AND NOT activities.student_in_branch(s.student_id, s.branch_id, i.branch_id)`,
                     [context.tenantId, body.itemId, body.studentId]).catch(() => []);
-                if (outside) return problem(context, req, 400, 'Validation Error', `Choose a learner of ${outside.branch}: ${outside.name} is not in this branch.`);
+                if (outside) return problem(context, req, 400, 'Validation Error', `Choose a student of ${outside.branch}: ${outside.name} is not in this branch.`);
             }
             const issue = await callFn<{ issueId: string }>('activities.fn_inventory_issue', context.tenantId, context.actorId, body);
             await notifyIssue(context, issue.issueId, 'issued');
@@ -89,6 +90,22 @@ export async function POST(req: NextRequest) {
                     dueDate: it?.today ?? new Date().toISOString().slice(0, 10), key: `rental-${issue.issueId}`,
                 });
                 invoiceId = inv?.invoiceId ?? null;
+            }
+            // The parent is told what their child took home, when it goes back and any charge (QA DQ-5)
+            if (body.studentId) {
+                const [it] = await query<{ name: string; quantity: number; due: string | null; currency: string }>(
+                    `SELECT i.name, x.quantity, x.due_on::text AS due, o.currency FROM activities.inventory_issues x
+                     JOIN activities.inventory_items i ON i.item_id = x.item_id JOIN tenant.organizations o ON o.tenant_id = x.tenant_id
+                     WHERE x.tenant_id = $1 AND x.issue_id = $2`, [context.tenantId, issue.issueId]);
+                if (it) {
+                    const amount = `${it.currency === 'INR' ? '₹' : `${it.currency} `}${charge.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+                    await notifyGuardians({
+                        tenantId: context.tenantId, studentIds: [String(body.studentId)], page: charge > 0 ? 'fees' : 'activities', module: 'equipment',
+                        eventType: charge > 0 ? 'inventory.rented.parent' : 'inventory.issued.parent', title: charge > 0 ? 'Rental charge invoiced' : 'Item issued',
+                        message: `Your child has been given ${it.quantity > 1 ? `${it.quantity} × ` : ''}${it.name}${it.due ? `, to return by ${it.due}` : ''}.${charge > 0 ? ` A rental charge of ${amount} has been invoiced; see Fees & Payments.` : ''}`,
+                        entityType: charge > 0 && invoiceId ? 'invoice' : 'inventory_issue', entityId: charge > 0 && invoiceId ? invoiceId : issue.issueId, createdBy: context.actorId,
+                    });
+                }
             }
             return ok(context, { ...issue, invoiceId }, 201);
         }

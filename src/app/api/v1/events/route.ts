@@ -3,7 +3,7 @@ import { callFn } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { can } from '@/lib/auth';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { requireStudentInScope } from '@/lib/api/scope';
+import { requireStudentInScope, studentIdsInScope } from '@/lib/api/scope';
 import { branchForWrite, checkEntries, mergeHiddenEntries, readObject, requireRecordInScope, scopeActivityRows } from '@/lib/activities/scope';
 import { query } from '@/lib/db/db';
 import { notifyGuardians } from '@/lib/notifications/service';
@@ -14,7 +14,8 @@ import { invalid } from '@/lib/api/validate';
 import { raiseChargeInvoice, voidUnpaidCharge } from '@/lib/billing/charge-invoice';
 
 /** What an event's entry fee is called on its invoice; matches have no entry fee. */
-const ENTRY_NOUN: Record<string, string> = { tournament: 'Tournament', recital: 'Recital', performance: 'Performance', exhibition: 'Exhibition', grading: 'Grading' };
+// A music academy's recital is invoiced as a "Performance Entry" (simple names); older "Recital Entry" invoices are still recognised
+const ENTRY_NOUN: Record<string, string> = { tournament: 'Tournament', recital: 'Performance', performance: 'Performance', exhibition: 'Exhibition', grading: 'Grading' };
 /** Invoice key of one entrant's entry fee (tournaments keep their original key, so older invoices are still found). */
 const entryKey = (kind: string, eventId: string, studentId: string) => `${kind === 'tournament' ? 'tournament' : 'event'}-entry-${eventId}-${studentId}`;
 
@@ -50,6 +51,27 @@ async function eventStudents(eventId: string): Promise<{ title: string; kind: st
                WHERE to_jsonb(f) ->> 'tournament_id' = $1::text AND f.status <> 'completed' AND f.tenant_id = (SELECT tenant_id FROM activities.events WHERE event_id = $1::uuid)`,
         [eventId, e.team_id]);
     return { title: e.title, kind: e.kind, ids: rows.map(r => r.student_id) };
+}
+
+/**
+ * Instructors and Staff limited to their batches record results only of their own events: a match of the team they coach,
+ * or an event whose entrants (and every learner named in the results) are all in their batches (or that has none). A branch-wide check let any
+ * instructor of the branch publish another instructor's recital results, which only a manager can correct (QA E2E-1).
+ * Returns the refusal message, or null when the user may record the results.
+ */
+async function resultsOutOfScope(context: { tenantId: string; actorId: string }, scoped: Set<string>, eventId: string, body: Record<string, unknown>) {
+    const [ev] = await query<{ coach: string | null }>(
+        `SELECT t.coach_user_id AS coach FROM activities.events e LEFT JOIN activities.teams t ON t.team_id = e.team_id
+         WHERE e.tenant_id = $1 AND e.event_id = $2`, [context.tenantId, eventId]);
+    if (ev?.coach && ev.coach === context.actorId) return null;
+    const entrants = (await eventStudents(eventId)).ids;
+    const named = Array.isArray(body.results) ? body.results.map(r => String((r as { studentId?: unknown })?.studentId ?? '')).filter(Boolean) : [];
+    const others = [...new Set([...entrants, ...named])].filter(id => !scoped.has(id));
+    // An event without entrants (a team with no players yet, a tournament with no entries) names no one else's learners
+    if (others.length > 0) {
+        return 'You can record results only for an event whose entrants are all in your batches (or a match of the team you coach). Ask a manager to record these results.';
+    }
+    return null;
 }
 
 const KINDS = ['match', 'tournament', 'performance', 'recital', 'exhibition', 'grading'];
@@ -142,6 +164,9 @@ export async function PUT(req: NextRequest) {
             if (correct && !context.isPlatformAdmin && !can(context.actorRole, 'students.write')) {
                 return problem(context, req, 403, 'Forbidden', 'Only a manager can correct a saved result.');
             }
+            const scoped = await studentIdsInScope(context);
+            const refusal = scoped ? await resultsOutOfScope(context, scoped, body.eventId, body) : null;
+            if (refusal) return problem(context, req, 403, 'Forbidden', refusal);
             const result = await callFn('activities.fn_event_complete', context.tenantId, context.actorId, body.eventId, { ...body, correct });
             await notifyEvent(context, body.eventId, correct ? 'result_corrected' : 'result');
             const ev = await eventStudents(body.eventId);
@@ -196,7 +221,7 @@ export async function PUT(req: NextRequest) {
                      ORDER BY 1`, [context.tenantId, body.eventId, added]);
                 if (outside.length > 0) {
                     const category = await academyCategory(context.tenantId);
-                    const who = category === 'sports' ? 'athletes' : category === 'music' ? 'learners' : 'students';
+                    const who = category === 'sports' ? 'athletes' : 'students';
                     return problem(context, req, 400, 'Validation Error',
                         `Only ${who} of ${outside[0].branch} can be entered. Not in this branch: ${outside.map(o => o.name).join(', ')}.`);
                 }

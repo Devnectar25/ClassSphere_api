@@ -36,11 +36,15 @@ export async function POST(req: NextRequest) {
             logo_url: string | null;
             primary_color: string | null;
             tagline: string | null;
+            address: string | null;
+            phone: string | null;
         }>(
             `SELECT g.guardian_id, g.first_name, g.last_name, o.name AS org_name, o.slug,
                     o.branding->>'logoUrl' AS logo_url,
                     o.branding->>'primaryColor' AS primary_color,
-                    o.branding->>'tagline' AS tagline
+                    o.branding->>'tagline' AS tagline,
+                    COALESCE(NULLIF(o.branding->>'academyAddress', ''), o.settings->>'address') AS address,
+                    COALESCE(NULLIF(o.branding->>'academyPhone', ''), o.settings->>'phone') AS phone
              FROM academics.guardians g JOIN tenant.organizations o ON o.tenant_id = g.tenant_id
              WHERE g.tenant_id = $1 AND lower(g.email) = $2 LIMIT 1`,
             [context.tenantId, to]);
@@ -65,7 +69,7 @@ export async function POST(req: NextRequest) {
         const introText = isReset
             ? `Your ${guardian.org_name} Parent Portal password has been reset. Your old password no longer works.`
             : `Your ${guardian.org_name} Parent Portal account is active.`;
-        const { html, attachments } = buildCredentialEmail({
+        const { html, attachments } = await buildCredentialEmail({
             recipientGreeting: `Dear ${name},`,
             introText,
             portalBadge: 'Parent Portal',
@@ -73,6 +77,8 @@ export async function POST(req: NextRequest) {
             tagline: guardian.tagline,
             logoUrl: guardian.logo_url,
             primaryColor: guardian.primary_color,
+            address: guardian.address,
+            phone: guardian.phone,
             portalUrl: signInUrl || null,
             portalUrlLabel: 'Portal URL',
             email: to,
