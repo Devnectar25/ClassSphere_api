@@ -44,14 +44,44 @@ BEGIN
     v_prefix := 'INV-' || TO_CHAR(p_cycle_date, 'YYYYMM') || '-';
     SELECT COUNT(*) INTO v_seq FROM billing.invoices WHERE tenant_id = p_tenant_id AND invoice_number LIKE v_prefix || '%';
 
-    -- Generate invoice for each actively enrolled student and course
+    -- Generate invoice for each actively enrolled student and course.
+    -- The course Fee is the fee for the whole course (the course form validates it as the "total course fee", and fee
+    -- plans bill it once in total). A cycle invoice is therefore one billing period's share of it: Fee / number of
+    -- periods in the course (monthly = 1 month, term = 3 months, annual = 12 months), the last period takes the rounding
+    -- remainder, and an enrollment is never billed more than the course Fee in total. A course without a duration has a
+    -- single period and is billed once. Term and annual courses are billed once per period, not every month (QA B-02).
     FOR v_student IN
-        SELECT s.student_id, e.enrollment_id, c.tuition_amount AS amount, c.title AS course_name
-        FROM academics.students s
-        JOIN academics.enrollments e ON e.student_id = s.student_id AND e.status = 'enrolled'
-        JOIN academics.batches b ON b.batch_id = e.batch_id
-        JOIN academics.courses c ON c.course_id = b.course_id
-        WHERE s.tenant_id = p_tenant_id AND s.status = 'active' AND c.tuition_amount > 0
+        SELECT y.student_id, y.enrollment_id, y.course_name,
+               CASE WHEN y.cycles_billed + 1 >= y.periods THEN y.course_fee - y.billed
+                    ELSE LEAST(ROUND(y.course_fee / y.periods, 2), y.course_fee - y.billed) END AS amount
+        FROM (
+            SELECT s.student_id, e.enrollment_id, c.tuition_amount AS course_fee, c.title AS course_name,
+                   CASE WHEN COALESCE(c.duration_months, 0) > 0
+                        THEN GREATEST(1, CEIL(c.duration_months::numeric
+                             / (CASE c.billing_period WHEN 'term' THEN 3 WHEN 'annual' THEN 12 ELSE 1 END)))::int
+                        ELSE 1 END AS periods,
+                   COALESCE(prev.billed, 0) AS billed, COALESCE(prev.cycles, 0) AS cycles_billed
+            FROM academics.students s
+            JOIN academics.enrollments e ON e.student_id = s.student_id AND e.status = 'enrolled'
+            JOIN academics.batches b ON b.batch_id = e.batch_id
+            JOIN academics.courses c ON c.course_id = b.course_id
+            -- Earlier cycle invoices of this enrollment (fee plan invoices are excluded below with the enrollment)
+            LEFT JOIN LATERAL (
+                SELECT SUM(x.subtotal_amount) AS billed, COUNT(*)::int AS cycles
+                FROM billing.invoices x
+                WHERE x.tenant_id = p_tenant_id AND x.enrollment_id = e.enrollment_id AND x.enrollment_plan_id IS NULL
+                  AND x.status NOT IN ('void', 'cancelled')
+                  -- Event entry fees, rental charges and welcome kits are linked to the enrollment too, but are not tuition (QA NEW-01 retest B)
+                  AND COALESCE(x.idempotency_key, '') !~ '^(tournament-entry|event-entry|rental|welcome-kit)-'
+            ) prev ON true
+            WHERE s.tenant_id = p_tenant_id AND s.status = 'active' AND c.tuition_amount > 0
+              -- Term and annual courses: one invoice per period, counted in calendar months of the cycle date
+              AND NOT EXISTS (SELECT 1 FROM billing.invoices x
+                              WHERE x.tenant_id = p_tenant_id AND x.enrollment_id = e.enrollment_id AND x.enrollment_plan_id IS NULL
+                                AND x.status NOT IN ('void', 'cancelled') AND COALESCE(x.idempotency_key, '') !~ '^(tournament-entry|event-entry|rental|welcome-kit)-'
+                                AND c.billing_period IN ('term', 'annual')
+                                AND date_trunc('month', x.due_date - 15) > date_trunc('month', p_cycle_date)
+                                    - make_interval(months => CASE c.billing_period WHEN 'term' THEN 3 ELSE 12 END))
           -- Enrollments on their own fee plan, or awaiting one after a transfer, are billed by that plan
           AND NOT EXISTS (SELECT 1 FROM billing.enrollment_fee_plans fp WHERE fp.enrollment_id = e.enrollment_id AND fp.status = 'active')
           AND NOT EXISTS (SELECT 1 FROM billing.course_transfers ct
@@ -59,8 +89,11 @@ BEGIN
           -- Each enrollment is billed once per month, whatever the idempotency key of the run (QA NEW-01: two runs double-billed)
           AND NOT EXISTS (SELECT 1 FROM billing.invoices x
                           WHERE x.tenant_id = p_tenant_id AND x.enrollment_id = e.enrollment_id AND x.billing_period = v_period
-                            AND x.invoice_number LIKE v_prefix || '%' AND x.status NOT IN ('void', 'cancelled'))
+                            AND x.invoice_number LIKE v_prefix || '%' AND x.status NOT IN ('void', 'cancelled') AND COALESCE(x.idempotency_key, '') !~ '^(tournament-entry|event-entry|rental|welcome-kit)-')
+        ) y
+        WHERE y.course_fee - y.billed > 0
     LOOP
+        CONTINUE WHEN v_student.amount <= 0;
         v_seq := v_seq + 1;
         v_inv_no := v_prefix || LPAD(v_seq::text, 4, '0');
 
@@ -313,7 +346,8 @@ SET search_path = billing, academics, public
 AS $$
     WITH pay AS (
         SELECT p.*, s.first_name || ' ' || s.last_name AS student_name, i.invoice_number,
-               p.payment_method NOT IN ('Cash', 'Cheque') AS is_online
+               -- Online = paid through the gateway; UPI or a bank transfer recorded at the desk is offline (QA B-19)
+               (p.gateway_payment_id IS NOT NULL OR p.payment_method IN ('Razorpay', 'Razorpay AutoPay')) AS is_online
         FROM billing.payments p
         JOIN academics.students s ON s.student_id = p.student_id
         JOIN billing.invoices i ON i.invoice_id = p.invoice_id

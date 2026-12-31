@@ -1,3 +1,4 @@
+import { refuseHiddenPage } from '@/lib/api/hidden-pages';
 import { NextRequest } from 'next/server';
 import { callFn, query, withTransaction } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
@@ -56,6 +57,8 @@ async function checkTest(db: Queryable, tenantId: string, body: Record<string, u
 export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
+    const hidden = refuseHiddenPage(context, req, 'tests');
+    if (hidden) return hidden;
     try {
         await callFn('academics.fn_tests_auto_complete', context.tenantId);
         const tests = await callFn<Array<{ batchId: string }>>('academics.fn_test_list', context.tenantId, context.branchId);

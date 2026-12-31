@@ -1144,6 +1144,8 @@ test('consumption: missing attendance – nothing is assumed, the credit waits u
     const [a, b] = [await sessionCourse('session'), await course(24000)];
     const { s, enrollmentId } = await attending(a);
     const other = await student(a.batchId);
+    // joined before the days marked below: attendance before the enrollment date is refused (B-13)
+    await query(`UPDATE academics.enrollments SET enrolled_at = $2 WHERE student_id = $1`, [other, `${local(-10)}T06:00:00Z`]);
     await markDays(a, s, -10, -3);
     await mark(a, other, local(-2)); // the class took place, this student was not marked
     await mark(a, s, local(-1));
@@ -1518,6 +1520,8 @@ test('workflow: every kind of session at once adds up and lists its dates', asyn
     const a = await sessionCourse('session');
     const { s, enrollmentId } = await attending(a);
     const other = await student(a.batchId);
+    // joined before the days marked below: attendance before the enrollment date is refused (B-13)
+    await query(`UPDATE academics.enrollments SET enrolled_at = $2 WHERE student_id = $1`, [other, `${local(-10)}T06:00:00Z`]);
     // two lessons on one weekday are one session
     await query(`INSERT INTO academics.batch_schedules (tenant_id, batch_id, weekday, start_time, end_time) SELECT $1, $2, d, '15:00', '16:00' FROM generate_series(1, 7) d`, [tenantId, a.batchId]);
     await markDays(a, s, -10, -8);
@@ -1683,4 +1687,112 @@ test('workflow: the new course has its own schedule; partial and excess payments
     const [st] = await query<Json>(`SELECT COUNT(*)::int n FROM academics.students WHERE student_id = $1`, [s]);
     assert.equal(st.n, 1, 'same student');
     await assertConsistent(s);
+});
+
+// ---- QA round B (finance of a music academy) ----
+const feesApi = await import('@/app/api/v1/fees/route');
+const invoicesApi = await import('@/app/api/v1/invoices/route');
+
+async function tuitionHead() {
+    const [head] = await query<{ fee_head_id: string }>(`SELECT fee_head_id FROM billing.fee_heads WHERE tenant_id = $1 AND upper(code) = 'TUITION'`, [tenantId]);
+    if (head) return head.fee_head_id;
+    return (await must(call(feesApi.POST, 'POST', 'TenantAdmin', { body: { type: 'fee_head', code: 'TUITION', name: 'Tuition Fee', feeType: 'recurring', frequency: 'monthly' } }))).feeHeadId as string;
+}
+
+test('QA B-01: a fee plan without a chosen template is billed at the catalogue fee; another branch\'s template never applies', async () => {
+    const c = await course(4500);
+    const tuition = await tuitionHead();
+    const north = await must(call(feesApi.POST, 'POST', 'TenantAdmin', {
+        body: { type: 'fee_plan', name: 'North 50%', courseId: c.courseId, branchId: otherBranchId, isActive: true, items: [{ feeHeadId: tuition, amount: 4500 }], discountType: 'percent', discountPercent: 50 },
+    }));
+    const s = await student(c.batchId);
+    const { enrollment_id } = await enrollmentOf(s, c.batchId);
+    const body = { enrollmentId: enrollment_id, paymentMode: 'one_time', firstDueDate: local(1) };
+    const preview = await must(call(transfers.POST, 'POST', 'Finance', { body: { action: 'preview_schedule', ...body } }));
+    const created = await must(call(transfers.POST, 'POST', 'Finance', { body: { action: 'create_fee_plan', ...body } }));
+    assert.deepEqual([created.courseFee, created.discount, created.netFee], [4500, 0, 4500]);
+    assert.deepEqual([preview.courseFee, preview.discount, preview.netFee], [created.courseFee, created.discount, created.netFee], 'preview and saved plan agree');
+    const [row] = await query<{ template_plan_id: string | null }>(`SELECT template_plan_id FROM billing.enrollment_fee_plans WHERE enrollment_id = $1`, [enrollment_id]);
+    assert.equal(row.template_plan_id, null);
+    // Choosing the other branch's template on purpose is refused
+    const s2 = await student(c.batchId);
+    const e2 = (await enrollmentOf(s2, c.batchId)).enrollment_id;
+    const refused = await call(transfers.POST, 'POST', 'Finance', { body: { action: 'create_fee_plan', enrollmentId: e2, paymentMode: 'one_time', firstDueDate: local(1), templatePlanId: north.planId } });
+    assert.equal(refused.status, 400);
+    assert.match(refused.detail, /different branch/);
+});
+
+test('QA B-05, B-09: an extra fee head gets its own share of each installment, and a rename keeps the discount', async () => {
+    const c = await course(4500);
+    const tuition = await tuitionHead();
+    const exam = (await must(call(feesApi.POST, 'POST', 'TenantAdmin', { body: { type: 'fee_head', code: `EXAM-${++counter}`, name: 'Exam Fee', feeType: 'fixed', frequency: 'once' } }))).feeHeadId;
+    const tpl = await must(call(feesApi.POST, 'POST', 'TenantAdmin', {
+        body: { type: 'fee_plan', name: 'Scholarship 500 off', courseId: c.courseId, branchId, isActive: true, items: [{ feeHeadId: tuition, amount: 4500 }, { feeHeadId: exam, amount: 300 }], discountType: 'flat', discountAmount: 500 },
+    }));
+    await must(call(feesApi.PUT, 'PUT', 'TenantAdmin', { body: { type: 'fee_plan', planId: tpl.planId, name: 'Scholarship 500 off (renamed)' } }));
+    const [stored] = await query<{ discount_type: string; discount_amount: string; is_active: boolean }>(
+        `SELECT discount_type, discount_amount::text, is_active FROM billing.fee_plans WHERE plan_id = $1`, [tpl.planId]);
+    assert.deepEqual([stored.discount_type, Number(stored.discount_amount), stored.is_active], ['flat', 500, true], 'fields not sent are kept');
+
+    const s = await student(c.batchId);
+    const { enrollment_id } = await enrollmentOf(s, c.batchId);
+    const created = await must(call(transfers.POST, 'POST', 'Finance', { body: { action: 'create_fee_plan', enrollmentId: enrollment_id, templatePlanId: tpl.planId, ...plan({ firstDueDate: local(1) }) } }));
+    assert.equal(created.netFee, 4300);
+    const items = await query<{ invoice_id: string; item_type: string; fee_head_id: string | null; amount: string }>(
+        `SELECT invoice_id, item_type, fee_head_id, amount::text FROM billing.invoice_items WHERE invoice_id = ANY($1::uuid[])`,
+        [created.installments.map((i: Json) => i.invoiceId)]);
+    const sum = (pick: (i: typeof items[number]) => boolean) => items.filter(pick).reduce((t, i) => t + Math.round(Number(i.amount) * 100), 0) / 100;
+    assert.equal(sum(i => i.fee_head_id === exam), 300, 'the exam fee is billed in full, once');
+    assert.equal(sum(i => i.item_type === 'tuition'), 4000, 'the discount comes off the tuition');
+    for (const inst of created.installments) assert.ok(items.some(i => i.invoice_id === inst.invoiceId && i.item_type === 'tuition'), 'every installment has a tuition line');
+});
+
+test('QA B-02, B-07: the billing cycle bills one period of the course fee; an unpaid invoice can be voided with a reason', async () => {
+    const monthly = await course(12000);                       // 12 months, monthly: 1,000 a month
+    const term = await course(6000);                           // 6 months, per term: 3,000 a term
+    await query(`UPDATE academics.courses SET billing_period = 'term', duration_months = 6 WHERE course_id = $1`, [term.courseId]);
+    const short = await course(1000);                          // 3 months, monthly: 333.33 + 333.33 + 333.34
+    await query(`UPDATE academics.courses SET duration_months = 3 WHERE course_id = $1`, [short.courseId]);
+    const [sm, st, ss] = [await student(monthly.batchId), await student(term.batchId), await student(short.batchId)];
+    const run = (date: string) => callFn('billing.fn_invoice_generate_cycle', tenantId, date, users.TenantAdmin, randomUUID());
+    const billed = async (s: string) => (await query<{ total_amount: string }>(
+        `SELECT total_amount::text FROM billing.invoices WHERE student_id = $1 AND status <> 'void' ORDER BY due_date`, [s])).map(r => Number(r.total_amount));
+    for (const date of ['2027-01-05', '2027-02-05', '2027-03-05', '2027-04-05']) await run(date);
+    assert.deepEqual(await billed(sm), [1000, 1000, 1000, 1000], 'monthly share of the course fee, not the whole fee every month');
+    assert.deepEqual(await billed(st), [3000, 3000], 'a term course is billed once per term');
+    assert.deepEqual(await billed(ss), [333.33, 333.33, 333.34], 'never more than the course fee; the last period takes the rounding');
+
+    // Void (QA B-07): a reason is required, the audit log keeps it, and only unpaid invoices without a fee plan qualify
+    const [april] = await query<{ invoice_id: string }>(`SELECT invoice_id FROM billing.invoices WHERE student_id = $1 AND billing_period = 'Apr 2027'`, [sm]);
+    const voidIt = (invoiceId: string, reason: unknown, role = 'Finance') => call(invoicesApi.PATCH, 'PATCH', role, { body: { action: 'void', invoiceId, reason } });
+    const list = await must(call(invoicesApi.GET, 'GET', 'Finance'));
+    assert.equal(list.invoices.find((i: Json) => i.invoiceId === april.invoice_id).voidable, true);
+    assert.equal((await voidIt(april.invoice_id, '')).status, 400);
+    assert.equal((await voidIt(april.invoice_id, 'Billed by mistake', 'Staff')).status, 403);
+    const done = await must(voidIt(april.invoice_id, 'Billed by mistake'));
+    assert.equal(done.status, 'void');
+    const [inv] = await query<{ status: string; balance_amount: string }>(`SELECT status, balance_amount::text FROM billing.invoices WHERE invoice_id = $1`, [april.invoice_id]);
+    assert.deepEqual([inv.status, Number(inv.balance_amount)], ['void', 0]);
+    const [log] = await audits('billing.invoice_voided', april.invoice_id);
+    assert.equal(log.actor_id, users.Finance);
+    assert.match(JSON.stringify(log), /Billed by mistake/);
+    assert.equal((await voidIt(april.invoice_id, 'Billed by mistake')).status, 409, 'voided once');
+    // The month can be billed again once its invoice is void
+    await run('2027-04-06');
+    assert.deepEqual(await billed(sm), [1000, 1000, 1000, 1000]);
+
+    const [jan] = await query<{ invoice_id: string }>(`SELECT invoice_id FROM billing.invoices WHERE student_id = $1 AND billing_period = 'Jan 2027'`, [sm]);
+    await pay(sm, { invoiceId: jan.invoice_id, amount: 100 });
+    assert.match((await voidIt(jan.invoice_id, 'Billed by mistake')).detail, /Only an unpaid invoice/);
+    const planned = await bill(await student(monthly.batchId), monthly, 2, 0);
+    assert.match((await voidIt(planned.invoices[0].invoiceId, 'Billed by mistake')).detail, /installment of a fee plan/);
+});
+
+test('QA B-14: a branch manager cannot enter the consumed fee', async () => {
+    users.BranchManager ??= await createUser('BranchManager');
+    const [a] = [await sessionCourse('session')];
+    const { enrollmentId } = await attending(a);
+    const r = await act('manual_review', enrollmentId, { consumedAmount: 100, reason: 'Agreed with the guardian' }, 'BranchManager');
+    assert.equal(r.status, 403);
+    assert.match(r.detail, /Only Finance may enter the consumed fee/);
 });

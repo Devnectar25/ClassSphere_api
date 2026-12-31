@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { refuseHiddenPage } from '@/lib/api/hidden-pages';
 import { query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
@@ -10,6 +11,9 @@ const RESPONDING_ROLES = ['Instructor', 'Staff', 'BranchManager', 'TenantAdmin',
 export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
+    // Absence requests are half of the Parent Requests page, which Finance does not use (QA-A-16 retest)
+    const hidden = refuseHiddenPage(context, req, 'advisory');
+    if (hidden) return hidden;
     try {
         // Staff and Instructors: their batches; Branch Managers: their branch; admins: everyone (QA BUG-P-02/P-03)
         const scopedStudents = await studentIdsVisible(context);
@@ -133,8 +137,9 @@ export async function PATCH(req: NextRequest) {
         await emitNotification({
             tenantId: context.tenantId, module: 'attendance',
             eventType: approved ? 'absence.approved' : 'absence.rejected',
-            title: approved ? 'Absence request confirmed' : 'Absence request cancelled',
-            message: `Your absence request has been ${approved ? 'confirmed' : 'cancelled'}. Student: ${absence.student_name}. Date: ${dateRange}. Decision date: ${decisionDate}.`,
+            // A refusal by the academy is 'not approved', not 'cancelled' (which reads as if the parent withdrew it) (QA DQ-7)
+            title: approved ? 'Absence request confirmed' : 'Absence request not approved',
+            message: `Your absence request ${approved ? 'has been confirmed' : 'was not approved by the academy'}. Student: ${absence.student_name}. Date: ${dateRange}. Decision date: ${decisionDate}.`,
             priority: 'normal', entityType: 'absence_request', entityId: absence.request_id,
             link: `/portal?absenceRequestId=${encodeURIComponent(absence.request_id)}&studentId=${encodeURIComponent(absence.student_id)}`,
             metadata: { requestId: absence.request_id, studentId: absence.student_id, studentName: absence.student_name, fromDate: absence.from_date, toDate: absence.to_date, decisionDate, status: nextStatus },

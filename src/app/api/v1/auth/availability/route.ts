@@ -26,7 +26,7 @@ export async function POST(req: NextRequest) {
 
         const phoneDigits = phone.replace(/\D/g, '').slice(-10);
         let phoneTaken = false;
-        let emailTaken = false;
+        const emailTaken = false;
 
         const checks: Promise<void>[] = [];
 
@@ -42,17 +42,9 @@ export async function POST(req: NextRequest) {
             })());
         }
 
-        if (email.includes('@')) {
-            checks.push((async () => {
-                const rows = await query<{ user_id: string }>(
-                    `SELECT user_id FROM identity_app.users 
-                     WHERE email IS NOT NULL AND lower(email) = lower($1) 
-                     LIMIT 1`,
-                    [email]
-                );
-                emailTaken = rows.length > 0;
-            })());
-        }
+        // The email is never taken for a new academy: its owner gets a sign-in of that academy, separate from any other
+        // sign-in of the same email (045_account_contexts; tenant.fn_tenant_register no longer refuses it). The field stays
+        // for older clients and is always false.
 
         await Promise.all(checks);
 

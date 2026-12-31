@@ -126,14 +126,20 @@ export async function GET(req: NextRequest) {
  * (assigned to the caller), individual students (found and in scope), and the event / meeting fields.
  */
 /**
- * Teachers and front-desk staff change only the notices they wrote; managers and admins any notice in their reach
+ * Teachers and front-desk staff change only the notices they wrote; branch managers their branch's notices (and academy-wide ones they wrote), admins any notice
  * (QA BUG-S-01: a teacher could edit, publish or delete the owner's academy-wide notices). Returns a problem or null.
  */
 async function authorOnlyProblem(context: RequestContext, noticeId: string): Promise<string | null> {
-    if (context.actorRole !== 'Instructor' && context.actorRole !== 'Staff') return null;
-    const [n] = await query<{ author_actor_id: string | null }>(`SELECT author_actor_id FROM engagement.notices WHERE notice_id = $1 AND tenant_id = $2`, [noticeId, context.tenantId]);
+    if (context.isPlatformAdmin) return null;
+    const teacher = context.actorRole === 'Instructor' || context.actorRole === 'Staff';
+    if (!teacher && !context.restrictedBranchId) return null;
+    const [n] = await query<{ author_actor_id: string | null; branch_id: string | null }>(
+        `SELECT author_actor_id, branch_id FROM engagement.notices WHERE notice_id = $1 AND tenant_id = $2`, [noticeId, context.tenantId]);
     if (!n) return null; // left to the caller's "not found"
-    return n.author_actor_id === context.actorId ? null : 'You can change only the notices you created.';
+    const own = n.author_actor_id === context.actorId;
+    if (teacher) return own ? null : 'You can change only the notices you created.';
+    // A branch manager manages their branch's notices; academy-wide ones written by someone else belong to the owner (QA-A-09)
+    return n.branch_id === null && !own ? 'This notice is for the whole academy. Only an academy administrator can change or delete it.' : null;
 }
 
 async function checkNotice(context: RequestContext, body: Record<string, unknown>, saved?: SavedNotice) {

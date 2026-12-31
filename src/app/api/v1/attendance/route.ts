@@ -2,7 +2,7 @@ import { NextRequest } from 'next/server';
 import { callFn, query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
-import { batchInScope, requireStudentInScope, staffScope } from '@/lib/api/scope';
+import { batchInScope, requireAssignedBatch, requireStudentInScope, staffScope } from '@/lib/api/scope';
 import { ensureAttendanceSchema } from '@/lib/attendance/schema';
 import {
     getAttendanceAudit,
@@ -267,6 +267,8 @@ export async function GET(req: NextRequest) {
     // Case 2: Daily roll call for a batch on a specific session date
     if (batchId && date) {
         try {
+            // Another academy's batch is not found (404), not an empty roll call (QA B-20)
+            await requireAssignedBatch(context, batchId, 'This batch is not available to you.');
             if (!(await batchInScope(context, batchId))) return problem(context, req, 403, 'Forbidden', 'This batch is not available to you.');
             const data = await callFn<{ students: Array<{ studentId: string }> }>('academics.fn_attendance_daily_get',
                 context.tenantId, batchId, date);
@@ -298,6 +300,7 @@ export async function GET(req: NextRequest) {
     }
 
     try {
+        await requireAssignedBatch(context, batchId, 'This batch is not available to you.'); // QA B-20
         if (!(await batchInScope(context, batchId))) return problem(context, req, 403, 'Forbidden', 'This batch is not available to you.');
         return ok(context, await callFn('academics.fn_attendance_register', context.tenantId, batchId, from, to));
     } catch (err) {
@@ -353,6 +356,8 @@ export async function POST(req: NextRequest) {
         if (!batchId || !sessionDate || !Array.isArray(effectiveRecords)) {
             return problem(context, req, 400, 'Validation Error', 'batchId, sessionDate, and records (or studentId) are required.');
         }
+        // Another academy's batch is a 404 even with an empty roll call, as for reads (QA NEW-03, retest B)
+        await requireAssignedBatch(context, batchId, 'This batch is not available to you.');
 
         const result = await saveStudentAttendance(context, {
             batchId,

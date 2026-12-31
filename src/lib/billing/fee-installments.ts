@@ -419,7 +419,7 @@ export async function getStudentCourseFeeBreakdown(
     const unlinked = invoiceRows.filter(inv => !inv.enrollment_id || !known.has(inv.enrollment_id));
     if (unlinked.length > 0) {
         courses.push(buildCourse(unlinked, {
-            enrollmentId: null, enrollmentStatus: null, courseId: 'general-dues', courseTitle: 'General Academy Tuition', courseCode: 'GEN-001',
+            enrollmentId: null, enrollmentStatus: null, courseId: 'general-dues', courseTitle: 'Other fees & charges', courseCode: 'GEN-001',
             advanceCredit: 0, feePlan: null, feePlanPending: false
         }, 0));
     }
@@ -632,6 +632,8 @@ async function resolvePaymentScope(tx: Queryable, params: {
          ORDER BY (invoice_id = $4::uuid) DESC NULLS LAST, invoices.due_date, installment_number NULLS LAST, invoice_number
          FOR UPDATE`,
         [tenantId, studentId, enrollmentId, invoiceId ?? null]);
+    // A charge with no course (entry fee, rental) is named by its own description in messages, not as tuition (QA E2E-14)
+    if (!enrollmentId && invoices[0]?.designation) courseTitle = invoices[0].designation;
     let fallbackInvoiceId = invoiceId ?? invoices[0]?.invoice_id;
     if (!fallbackInvoiceId) {
         const [last] = await tx.query<{ invoice_id: string }>(
@@ -703,7 +705,14 @@ export async function postCoursePayment(tx: Queryable, params: ProcessPaymentPar
     if (!Number.isFinite(amount) || amount <= 0 || Math.abs(amount * 100 - Math.round(amount * 100)) > 1e-6) {
         throw billingError('invalid', 'Payment amount must be a positive amount with at most two decimals.');
     }
-    const paidOn = params.paymentDate ? new Date(params.paymentDate) : new Date();
+    // A chosen date of today is the moment of recording. An earlier date has no known time: it is kept at 12:00 UTC (the
+    // same calendar day in every academy time zone) and receipts show only its date. A later date than the academy's
+    // today is refused. It used to be stored as midnight UTC, so receipts showed "5:30 am" for every payment (QA B-11).
+    const dateOnly = params.paymentDate && /^\d{4}-\d{2}-\d{2}$/.test(params.paymentDate) ? params.paymentDate : null;
+    const today = dateOnly ? await academyToday(tx, tenantId) : null;
+    if (dateOnly && today && dateOnly > today) throw billingError('invalid', 'Payment date cannot be in the future.');
+    const paidOn = !params.paymentDate || (dateOnly && dateOnly === today) ? new Date()
+        : dateOnly ? new Date(`${dateOnly}T12:00:00.000Z`) : new Date(params.paymentDate);
     if (Number.isNaN(paidOn.getTime())) throw billingError('invalid', 'Payment date is not valid.');
     if (paidOn.getTime() > Date.now() + 86400000) throw billingError('invalid', 'Payment date cannot be in the future.');
     // Back-dating is for late paperwork, not for rewriting old periods
@@ -964,9 +973,21 @@ export async function createFeePaymentOrder(params: {
     const scope = await withTransaction(async tx => {
         await lockStudent(tx, tenantId, studentId);
         const found = await resolvePaymentScope(tx, params);
-        const due = found.invoices.reduce((total, i) => total + toMinor(i.balance_amount), 0);
-        if (due === 0) throw billingError('invalid', `${found.courseTitle} has no outstanding balance.`);
-        if (toMinor(amount) > due) throw billingError('invalid', `Amount exceeds the outstanding balance of ${fromMinor(due).toFixed(2)} for ${found.courseTitle}.`);
+        // A bank or counter payment the parent declared is not settled until Finance verifies it, but it must not be paid
+        // a second time online meanwhile (QA E2E-3); the same rule as declarePayment
+        const pending = await tx.query<{ invoice_id: string; amount: string }>(
+            `SELECT invoice_id, SUM(amount)::text AS amount FROM billing.payments
+             WHERE tenant_id = $1 AND student_id = $2 AND status = 'verification_pending' GROUP BY invoice_id`, [tenantId, studentId]);
+        const awaiting = (id: string) => toMinor(pending.find(p => p.invoice_id === id)?.amount);
+        const balance = found.invoices.reduce((total, i) => total + toMinor(i.balance_amount), 0);
+        const due = found.invoices.reduce((total, i) => total + Math.max(0, toMinor(i.balance_amount) - awaiting(i.invoice_id)), 0);
+        if (balance === 0) throw billingError('invalid', `${found.courseTitle} has no outstanding balance.`);
+        if (due === 0) throw billingError('conflict', `The balance of ${found.courseTitle} has already been declared as paid and is waiting for the academy to verify it.`);
+        if (toMinor(amount) > due) {
+            throw billingError('invalid', balance > due
+                ? `Amount exceeds the ${fromMinor(due).toFixed(2)} still to pay for ${found.courseTitle} (${fromMinor(balance - due).toFixed(2)} is waiting for verification).`
+                : `Amount exceeds the outstanding balance of ${fromMinor(due).toFixed(2)} for ${found.courseTitle}.`);
+        }
         return found;
     });
 
@@ -1177,11 +1198,22 @@ export async function reconcileFeePaymentOrders(params: { tenantId: string; stud
 
 /** Marks an online attempt as failed. The order can still be paid later; nothing is posted. */
 export async function failFeePaymentOrder(params: { orderId: string; reason: string; portal?: { tenantId: string; studentId: string } }): Promise<boolean> {
-    const rows = await query<{ order_id: string }>(
-        `UPDATE billing.payment_orders SET status = 'failed', failure_reason = $2, failed_at = clock_timestamp()
-         WHERE order_id = $1 AND status IN ('created', 'failed')
-           AND ($3::uuid IS NULL OR (tenant_id = $3::uuid AND student_id = $4::uuid)) RETURNING order_id`,
+    const rows = await query<{ order_id: string; tenant_id: string; amount: string; student: string; branch_id: string | null }>(
+        `UPDATE billing.payment_orders po SET status = 'failed', failure_reason = $2, failed_at = clock_timestamp()
+         FROM academics.students s
+         WHERE po.order_id = $1 AND po.status IN ('created', 'failed') AND s.student_id = po.student_id
+           AND ($3::uuid IS NULL OR (po.tenant_id = $3::uuid AND po.student_id = $4::uuid))
+         RETURNING po.order_id, po.tenant_id, po.amount::text, btrim(s.first_name || ' ' || s.last_name) AS student, s.branch_id`,
         [params.orderId, params.reason.slice(0, 300), params.portal?.tenantId ?? null, params.portal?.studentId ?? null]);
-    if (rows.length > 0) return true;
+    if (rows.length > 0) {
+        // Finance hears of a failed online payment once (the order id keeps a repeated failure callback silent)
+        const { emitNotification } = await import('@/lib/notifications/service');
+        await emitNotification({
+            tenantId: rows[0].tenant_id, branchId: rows[0].branch_id, module: 'payments', eventType: 'payment.failed',
+            title: 'Online payment failed', message: `${rows[0].student}: a payment of ${Number(rows[0].amount).toFixed(2)} failed. ${params.reason.slice(0, 120)}`,
+            entityType: 'payment_order', entityId: rows[0].order_id, link: '/dashboard/finance?tab=payments', dedupeKey: `payment-failed-${rows[0].order_id}`,
+        });
+        return true;
+    }
     return (await query(`SELECT 1 FROM billing.payment_orders WHERE order_id = $1`, [params.orderId])).length > 0;
 }

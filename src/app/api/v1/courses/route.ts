@@ -5,6 +5,7 @@ import { ok, fail, problem } from '@/lib/api/respond';
 import { staffScope } from '@/lib/api/scope';
 import { emitNotification } from '@/lib/notifications/service';
 import * as v from '@/lib/api/validate';
+import { assertProgramStartFitsBatches } from '@/lib/academics/program-dates';
 
 const DUPLICATE_CODE = {
     courses_tenant_id_code_key: 'A course with this code already exists. Choose a different code.',
@@ -68,6 +69,20 @@ async function readCourseExtras(tenantId: string, body: Record<string, unknown>)
         if (!b) v.invalid('The selected branch does not exist.');
     }
     return { durationMonths, tuitionAmount, billingPeriod, ageGroup, completionPolicy, startDate, branchId };
+}
+
+/**
+ * A title is used once where it is offered: two courses of the same name cannot both reach one branch (an academy-wide
+ * course reaches every branch). Branch-only courses of different branches may share a title (QA-A-14).
+ */
+async function checkDuplicateTitle(tenantId: string, title: string, branchId: string | null, courseId: string | null) {
+    const [dup] = await query<{ title: string }>(
+        `SELECT title FROM academics.courses
+         WHERE tenant_id = $1 AND lower(trim(title)) = lower(trim($2))
+           AND ($3::uuid IS NULL OR branch_id IS NULL OR branch_id = $3::uuid)
+           AND ($4::uuid IS NULL OR course_id <> $4::uuid)
+         LIMIT 1`, [tenantId, title, branchId, courseId]);
+    if (dup) throw Object.assign(new Error(`A course named "${dup.title.trim()}" already exists. Choose a different title.`), { code: '23505' });
 }
 
 // academics.courses.age_group comes from migration 034 (it was added at runtime before)
@@ -222,6 +237,7 @@ export async function POST(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'Add at least one subject to the course.');
         }
         const safeBranchId = context.restrictedBranchId || branchId;
+        await checkDuplicateTitle(context.tenantId, title, safeBranchId, null);
         // One transaction: the course, its branch/dates and subject fees are saved together or not at all
         const result = await withTransaction(async tx => {
             const [row] = await tx.query<{ result: { courseId?: string; course_id?: string } }>(
@@ -294,7 +310,9 @@ export async function PUT(req: NextRequest) {
         if (typeof title !== 'string' || typeof code !== 'string' || typeof category !== 'string' || !title.trim() || !code.trim() || !category.trim()) {
             return problem(context, req, 400, 'Validation Error', 'Course title, code and category are required.');
         }
-        const { durationMonths, tuitionAmount, billingPeriod, ageGroup: cleanAgeGroup, completionPolicy } = await readCourseExtras(context.tenantId, body);
+        const { durationMonths, tuitionAmount, billingPeriod, ageGroup: cleanAgeGroup, completionPolicy, startDate: checkedStart } = await readCourseExtras(context.tenantId, body);
+        // Its batches cannot start before the program: a later program start date is refused while one does (owner request 2026-12-28)
+        if (startDate !== undefined) await assertProgramStartFitsBatches(context.tenantId, courseId, (checkedStart as string | null) ?? null);
 
         const cleanCode = String(code).trim().toUpperCase();
         if (cleanCode.length < 1 || cleanCode.length > 30) {
@@ -335,6 +353,16 @@ export async function PUT(req: NextRequest) {
             );
             if (lockedRows.length > 0) {
                 return problem(context, req, 400, 'Validation Error', `Cannot remove subject '${lockedRows[0].name}' because students have already enrolled in it.`);
+            }
+        }
+
+        // A new title (or a new branch) must not repeat another course's title there; an old duplicate may stay (QA-A-14)
+        {
+            const [saved] = await query<{ title: string; branch_id: string | null }>(`SELECT title, branch_id FROM academics.courses WHERE course_id = $1 AND tenant_id = $2`, [courseId, context.tenantId]);
+            const nextBranch = branchId === undefined ? (saved?.branch_id ?? null)
+                : (context.restrictedBranchId || (branchId && branchId !== 'all' ? v.uuid(branchId, 'Branch') as string : null));
+            if (saved && (saved.title.trim().toLowerCase() !== title.trim().toLowerCase() || nextBranch !== saved.branch_id)) {
+                await checkDuplicateTitle(context.tenantId, title, nextBranch, courseId);
             }
         }
 

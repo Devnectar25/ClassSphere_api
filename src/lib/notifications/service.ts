@@ -877,7 +877,7 @@ export async function markAllNotificationsRead(tenantId: string, userId: string,
 // Staff notifications above never reach guardians. These helpers address parents explicitly, with links into
 // the parent portal (/portal?page=…), so both panels show the same event to the right people.
 
-export type PortalPage = 'overview' | 'attendance' | 'fees' | 'results' | 'notices' | 'achievements' | 'advisory' | 'activities'
+export type PortalPage = 'overview' | 'attendance' | 'fees' | 'results' | 'notices' | 'achievements' | 'advisory' | 'activities' | 'timetable'
     | 'matches' | 'tournaments' | 'membership' | 'progress' | 'equipment';
 
 /** Portal sign-ins of the guardians (parents) of the given students. */
@@ -923,6 +923,12 @@ export async function guardianUserIdsForNotice(tenantId: string, noticeId: strin
  * Notifies parents in their portal. Pass the students concerned (their guardians are resolved) or explicit user ids.
  * Never throws: a failed notification must not fail the action that caused it.
  */
+const YOUR_CHILD = /\byour child\b/i;
+/** "Your child's team" → "Aarav's team", "a review for your child" → "a review for Aarav". */
+function nameChild(message: string, name: string) {
+    return message.replace(/\byour child('s)?\b/gi, (_, s: string | undefined) => `${name}${s ? "'s" : ''}`);
+}
+
 export async function notifyGuardians(input: Omit<EmitNotificationInput, 'recipientUserIds' | 'link'> & {
     studentIds?: string[];
     userIds?: string[];
@@ -930,6 +936,24 @@ export async function notifyGuardians(input: Omit<EmitNotificationInput, 'recipi
 }): Promise<string | null> {
     try {
         const { studentIds, userIds, page, ...rest } = input;
+        // "Your child" is ambiguous for a parent of several children (QA E2E-9): a message about one child names them, and a
+        // "your child" message about several children goes out once per child, so each parent reads their own child's name
+        const children = [...new Set((studentIds ?? []).map(String))];
+        if (!userIds && YOUR_CHILD.test(rest.message)) {
+            if (children.length > 1) {
+                let last: string | null = null;
+                for (const id of children) {
+                    last = (await notifyGuardians({ ...input, studentIds: [id], dedupeKey: input.dedupeKey ? `${input.dedupeKey}:${id}` : input.dedupeKey })) ?? last;
+                }
+                return last;
+            }
+            if (children.length === 1) {
+                const [child] = await query<{ name: string }>(
+                    `SELECT COALESCE(NULLIF(btrim(first_name), ''), 'Your child') AS name FROM academics.students WHERE tenant_id = $1 AND student_id = $2`,
+                    [input.tenantId, children[0]]);
+                if (child) rest.message = nameChild(rest.message, child.name);
+            }
+        }
         const candidates = userIds ?? await guardianUserIdsForStudents(input.tenantId, studentIds ?? []);
         if (candidates.length === 0) return null;
         // A parent who is also staff here works in the dashboard (and gets the staff copy there): no portal duplicate
@@ -942,7 +966,9 @@ export async function notifyGuardians(input: Omit<EmitNotificationInput, 'recipi
         if (recipients.length === 0) return null;
         // The record the notification is about is in the link, so the portal can open and highlight that one item
         const focus = rest.entityId ? `&focus=${encodeURIComponent(String(rest.entityId))}` : '';
-        return await emitNotification({ ...rest, link: `/portal?page=${page}${focus}`, recipientUserIds: recipients });
+        // About one child: the portal opens on that child (a parent of several otherwise lands on whoever was selected)
+        const ward = studentIds && new Set(studentIds.map(String)).size === 1 ? `&ward=${encodeURIComponent(String(studentIds[0]))}` : '';
+        return await emitNotification({ ...rest, link: `/portal?page=${page}${focus}${ward}`, recipientUserIds: recipients });
     } catch (err) {
         console.error('[Notifications] notifyGuardians failed:', err);
         return null;

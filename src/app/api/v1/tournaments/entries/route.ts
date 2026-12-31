@@ -1,3 +1,4 @@
+import { requireModuleInAcademy } from '@/lib/activities/academy-type';
 import { NextRequest } from 'next/server';
 import { query, withTransaction } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
@@ -24,6 +25,7 @@ export async function GET(req: NextRequest) {
     const context = await authorize(req, 'academics.read');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'tournaments');
         await requireTournamentSchema();
         const sp = req.nextUrl.searchParams;
         const t = await loadTournament(context, sp.get('tournamentId'));
@@ -67,6 +69,7 @@ export async function POST(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'tournaments');
         await requireTournamentSchema();
         const body = await req.json();
         const t = await loadTournament(context, body?.tournamentId, { write: true });
@@ -143,6 +146,7 @@ export async function PUT(req: NextRequest) {
     const context = await authorize(req, 'students.write');
     if (context instanceof Response) return context;
     try {
+        await requireModuleInAcademy(context, 'tournaments');
         await requireTournamentSchema();
         requireTournamentManager(context);
         const body = await req.json();

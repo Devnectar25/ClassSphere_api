@@ -168,3 +168,115 @@ test('late-fee rule: a percentage above 100 is refused', async () => {
     await refused(call('billing/late-fee-rules', 'PUT', { calcMethod: 'percent', value: 101, graceDays: 5 }), 'between 0 and 100');
     await must(call('billing/late-fee-rules', 'PUT', { calcMethod: 'percent', value: 100, graceDays: 5 }));
 });
+
+const branchHeads = async () => new Map((await must(call('branches', 'GET'))).map((b: Json) => [b.branchId, b.headName ?? null]));
+async function newBranch(name: string, code: string) {
+    return (await must(call('branches', 'POST', { name, code }))).branchId as string;
+}
+async function newManager(name: string, branch: string) {
+    return must(call('staff', 'POST', { fullName: name, email: `${code()}@setup.test`, role: 'BranchManager', branchId: branch, password: 'Strong#Pass1' }));
+}
+const code = () => `m${randomUUID().slice(0, 8)}`;
+
+test('branches: a branch with active staff is not deleted; its programs stay branch-only (QA-A-02)', async () => {
+    const riverside = await newBranch('Riverside Studio', 'RIV-1');
+    const manager = await newManager('Mira Shah', riverside);
+    const [course] = await query<{ course_id: string }>(
+        `INSERT INTO academics.courses (tenant_id, title, code, category, tuition_amount, duration_months, branch_id) VALUES ($1, 'Riverside Violin', 'RV-1', 'Music', 1000, 12, $2) RETURNING course_id`, [tenantId, riverside]);
+    await refused(call('branches', 'DELETE', { branchId: riverside }), 'Mira Shah (Branch Manager)', 409);
+    const [m] = await query<{ branch_id: string }>(`SELECT branch_id FROM tenant.memberships WHERE membership_id = $1`, [manager.membershipId]);
+    assert.equal(m.branch_id, riverside, 'nobody was moved');
+
+    // Once the staff are deactivated the branch can go; deactivated accounts keep no access
+    await must(call('staff', 'PUT', { membershipId: manager.membershipId, isActive: false }));
+    await must(call('branches', 'DELETE', { branchId: riverside }));
+    const [c] = await query<{ branch_id: string | null }>(`SELECT branch_id FROM academics.courses WHERE course_id = $1`, [course.course_id]);
+    assert.equal(c.branch_id, branchId, 'the program moved with its batches to the primary branch, not academy-wide');
+    const [after] = await query<{ is_active: boolean; role: string }>(`SELECT is_active, role FROM tenant.memberships WHERE membership_id = $1`, [manager.membershipId]);
+    assert.equal(after.is_active, false);
+    // Reactivating them does not make them manager of the primary branch (QA-A-21): they are now Staff, who see only assigned batches
+    assert.equal(after.role, 'Staff');
+    await must(call('staff', 'PUT', { membershipId: manager.membershipId, isActive: true }));
+    const [back] = await query<{ role: string }>(`SELECT role FROM tenant.memberships WHERE membership_id = $1`, [manager.membershipId]);
+    assert.equal(back.role, 'Staff');
+    const [log] = await query<{ action: string }>(`SELECT action FROM audit.compliance_logs WHERE tenant_id = $1 AND entity_id = $2::text AND action = 'staff.role_changed'`, [tenantId, manager.membershipId]);
+    assert.ok(log, 'the role change is audited');
+});
+
+test('branches: the head is an active manager of the branch; replacing one is explicit (QA-A-13)', async () => {
+    const a = await newBranch('Head Branch A', 'HBA'), b = await newBranch('Head Branch B', 'HBB');
+    const ravi = await newManager('Ravi Nair', a);
+    const [{ user_id: raviUser }] = await query<{ user_id: string }>(`SELECT user_id FROM tenant.memberships WHERE membership_id = $1`, [ravi.membershipId]);
+    assert.equal((await branchHeads()).get(a), 'Ravi Nair');
+    // Ravi becomes head of B: A no longer shows him
+    await must(call('branches', 'PUT', { branchId: b, name: 'Head Branch B', code: 'HBB', headUserId: raviUser }));
+    let heads = await branchHeads();
+    assert.deepEqual([heads.get(a), heads.get(b)], [null, 'Ravi Nair']);
+    // B's manager is not silently unlinked (a Branch Manager without a branch would see every branch)
+    const anu = await newManager('Anu Das', a);
+    const [{ user_id: anuUser }] = await query<{ user_id: string }>(`SELECT user_id FROM tenant.memberships WHERE membership_id = $1`, [anu.membershipId]);
+    await refused(call('branches', 'PUT', { branchId: b, name: 'Head Branch B', code: 'HBB', headUserId: anuUser }), 'Ravi Nair is still the Branch Manager');
+    // A deactivated manager is no longer shown as head
+    await must(call('staff', 'PUT', { membershipId: ravi.membershipId, isActive: false }));
+    heads = await branchHeads();
+    assert.equal(heads.get(b), null);
+});
+
+test('courses: a title is used once where the course is offered (QA-A-14)', async () => {
+    const base = { code: 'PG-1', category: 'Music', durationMonths: 12, tuitionAmount: 1000, billingPeriod: 'monthly', subjects: [{ name: 'Piano', feeAmount: 1000 }] };
+    await must(call('courses', 'POST', { ...base, title: 'Piano Grade One' }));
+    await refused(call('courses', 'POST', { ...base, code: 'PG-2', title: '  piano grade one ' }), 'A course named "Piano Grade One" already exists', 409);
+    // Branch-only courses of two different branches may share a title
+    const east = await newBranch('Title East', 'TE-1'), west = await newBranch('Title West', 'TW-1');
+    await must(call('courses', 'POST', { ...base, code: 'VB-1', title: 'Violin Basics', branchId: east }));
+    await must(call('courses', 'POST', { ...base, code: 'VB-2', title: 'Violin Basics', branchId: west }));
+    await refused(call('courses', 'POST', { ...base, code: 'VB-3', title: 'Violin Basics' }), 'already exists', 409);
+});
+
+test('staff: a full name has no digits (QA-A-15)', async () => {
+    await refused(call('staff', 'POST', { fullName: 'QA Dig1ts', email: `${code()}@setup.test`, role: 'Staff', password: 'Strong#Pass1' }), 'Full name must contain only letters');
+    await must(call('staff', 'POST', { fullName: "Dr. Anne O'Neil-Rao", email: `${code()}@setup.test`, role: 'Staff', password: 'Strong#Pass1' }));
+});
+
+test('batches: no double-booked instructor, no overlapping sessions; a closed batch keeps its instructor (QA-A-05 / QA-A-20)', async () => {
+    const [course] = await query<{ course_id: string }>(
+        `INSERT INTO academics.courses (tenant_id, title, code, category, tuition_amount, duration_months, branch_id) VALUES ($1, 'Guitar Clash', 'GC-1', 'Music', 1000, 12, $2) RETURNING course_id`, [tenantId, branchId]);
+    const teacher = await must(call('staff', 'POST', { fullName: 'Ravi Kumar', email: `${code()}@setup.test`, role: 'Instructor', branchId, password: 'Strong#Pass1' }));
+    const [{ user_id: ravi }] = await query<{ user_id: string }>(`SELECT user_id FROM tenant.memberships WHERE membership_id = $1`, [teacher.membershipId]);
+    const base = { courseId: course.course_id, branchId, startDate: '2027-01-01', capacity: 10 };
+    const a = await must(call('batches', 'POST', { ...base, name: 'Mon Five', instructorUserId: ravi, room: 'Room A', schedules: [{ weekday: 1, startTime: '17:00', endTime: '18:00' }] }));
+    await refused(call('batches', 'POST', { ...base, name: 'Mon Half Five', instructorUserId: ravi, room: 'Room B', schedules: [{ weekday: 1, startTime: '17:30', endTime: '18:30' }] }),
+        'Ravi Kumar already teaches "Mon Five"', 409);
+    await refused(call('batches', 'POST', { ...base, name: 'Tue Twice', schedules: [{ weekday: 2, startTime: '10:00', endTime: '11:00' }, { weekday: 2, startTime: '10:30', endTime: '11:30' }] }),
+        'Sessions 1 and 2 overlap');
+    // Assigning him later to a batch at the same time is refused too; another time is fine
+    const b = await must(call('batches', 'POST', { ...base, name: 'Mon Late', room: 'Room C', schedules: [{ weekday: 1, startTime: '17:45', endTime: '18:15' }] }));
+    await refused(call('batches', 'PATCH', { batchId: b.batchId, instructorUserId: ravi }), 'already teaches', 409);
+    const c = await must(call('batches', 'POST', { ...base, name: 'Mon Seven', instructorUserId: ravi, schedules: [{ weekday: 1, startTime: '19:00', endTime: '20:00' }] }));
+    assert.ok(c.batchId);
+
+    // A completed batch keeps the record of who taught it
+    await query(`UPDATE academics.batches SET status = 'completed' WHERE batch_id = $1`, [a.batchId]);
+    await refused(call('batches', 'PATCH', { batchId: a.batchId, instructorUserId: null }), 'its instructor can no longer be changed');
+    const [row] = await query<{ instructor_user_id: string | null }>(`SELECT instructor_user_id FROM academics.batches WHERE batch_id = $1`, [a.batchId]);
+    assert.equal(row.instructor_user_id, ravi);
+});
+
+test('batches: a batch cannot start before its program; a program cannot move after its batches (owner request 2026-12-28)', async () => {
+    const day = (o: number) => new Date(Date.now() + 5.5 * 3600_000 + o * 86400_000).toISOString().slice(0, 10);
+    const [course] = await query<{ course_id: string }>(
+        `INSERT INTO academics.courses (tenant_id, title, code, category, tuition_amount, duration_months, start_date) VALUES ($1, 'Summer Guitar Camp', 'SGC-1', 'Music', 1000, 3, $2::date) RETURNING course_id`, [tenantId, day(30)]);
+    const base = { name: 'Camp Batch A', courseId: course.course_id, branchId, capacity: 10, schedules: [{ weekday: 6, startTime: '07:00', endTime: '08:00' }] };
+    await refused(call('batches', 'POST', { ...base, startDate: day(10) }), 'A batch cannot start before its program');
+    await refused(call('batches', 'POST', base), 'A batch cannot start before its program'); // no date = today
+    const b = await must(call('batches', 'POST', { ...base, startDate: day(30) }));
+    const batchId = b.batchId ?? b.batch?.batch_id ?? b.batch?.batchId;
+    assert.ok(batchId);
+    // Editing it to start earlier is refused; other edits of it still work
+    await refused(call('batches', 'PUT', { batchId, name: 'Camp Batch A', startDate: day(29) }), 'A batch cannot start before its program');
+    await must(call('batches', 'PUT', { batchId, name: 'Camp Batch A1' }));
+    // The program cannot move its start after that batch
+    const courseBody = { courseId: course.course_id, title: 'Summer Guitar Camp', code: 'SGC-1', category: 'Music', durationMonths: 3, tuitionAmount: 1000, billingPeriod: 'monthly' };
+    await refused(call('courses', 'PUT', { ...courseBody, startDate: day(40) }), 'these batches start earlier');
+    await must(call('courses', 'PUT', { ...courseBody, startDate: day(20) }));
+});

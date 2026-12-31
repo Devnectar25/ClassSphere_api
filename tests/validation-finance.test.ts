@@ -226,3 +226,18 @@ test('audit report: limit and offset are whole numbers', async () => {
     await must(audit('&limit=500&offset=0'));
     await must(audit(''));
 });
+
+test('QA B-15, B-11: payment amounts are plain numbers; tomorrow is refused; today keeps the real time', async () => {
+    const pay = (extra: Json) => call('payments', 'POST', { key: randomUUID(), body: { studentId: student, invoiceId: invoice, amount: 1, paymentMethod: 'Cash', ...extra } });
+    await refused(pay({ amount: '1e1' }), 'Payment amount must be a number');
+    await refused(pay({ amount: '0x10' }), 'Payment amount must be a number');
+    await refused(pay({ amount: [5] }), 'Payment amount must be a number');
+    await refused(pay({ paymentDate: shift(1) }), 'cannot be in the future');
+    const r = await must(pay({ amount: '2.50', paymentDate: todayIn() }));
+    const [row] = await query<{ amount: string; created_at: Date }>(`SELECT amount::text, created_at FROM billing.payments WHERE payment_id = $1`, [r.receipts[0].paymentId]);
+    assert.equal(row.amount, '2.50');
+    assert.ok(Math.abs(Date.now() - new Date(row.created_at).getTime()) < 120_000, 'a payment dated today is stamped with the time it was recorded');
+    const back = await must(pay({ paymentDate: shift(-3) }));
+    const [old] = await query<{ created_at: Date }>(`SELECT created_at FROM billing.payments WHERE payment_id = $1`, [back.receipts[0].paymentId]);
+    assert.equal(new Date(old.created_at).toISOString(), `${shift(-3)}T12:00:00.000Z`, 'a back-dated payment keeps its calendar day');
+});

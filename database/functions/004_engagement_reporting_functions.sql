@@ -356,7 +356,8 @@ AS $$
         SELECT date_trunc('month', CURRENT_DATE) - (n || ' months')::interval AS month_start
         FROM generate_series(5, 0, -1) n
     ), pay_raw AS (
-        SELECT amount, status, created_at, payment_method NOT IN ('Cash', 'Cheque') AS is_online, student_id
+        -- Online = paid through the gateway; UPI or a bank transfer recorded at the desk is offline (QA B-19)
+        SELECT amount, status, created_at, (gateway_payment_id IS NOT NULL OR payment_method IN ('Razorpay', 'Razorpay AutoPay')) AS is_online, student_id
         FROM billing.payments WHERE tenant_id = p_tenant_id
         UNION ALL
         SELECT paid_amount AS amount, 'posted' AS status, COALESCE(updated_at, created_at) AS created_at, false AS is_online, student_id

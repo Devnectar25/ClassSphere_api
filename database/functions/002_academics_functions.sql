@@ -711,19 +711,23 @@ BEGIN
         RAISE EXCEPTION 'Guardian not found' USING ERRCODE = 'P0002';
     END IF;
 
+    -- The parent's sign-in of this academy (045_account_contexts): the linked one, else this email's parent account here.
+    -- A sign-in of another academy or of this academy's staff is never reused: the parent gets their own account.
     v_user_id := v_guardian.user_id;
     IF v_user_id IS NULL THEN
-        SELECT user_id INTO v_user_id FROM identity_app.users WHERE lower(email) = lower(v_guardian.email);
+        v_user_id := identity_app.fn_context_account(p_tenant_id, 'parent', v_guardian.email);
     END IF;
     IF v_user_id IS NULL THEN
-        INSERT INTO identity_app.users (email, password_hash, full_name, phone, email_verified_at, phone_verified_at)
+        INSERT INTO identity_app.users (email, password_hash, full_name, phone, email_verified_at, phone_verified_at, account_tenant_id, account_portal)
         VALUES (
             lower(v_guardian.email),
             p_password_hash,
             v_guardian.first_name || ' ' || v_guardian.last_name,
             v_guardian.phone,
             CASE WHEN v_guardian.email IS NOT NULL THEN clock_timestamp() ELSE NULL END,
-            CASE WHEN v_guardian.phone IS NOT NULL THEN clock_timestamp() ELSE NULL END
+            CASE WHEN v_guardian.phone IS NOT NULL THEN clock_timestamp() ELSE NULL END,
+            p_tenant_id,
+            'parent'
         )
         RETURNING user_id INTO v_user_id;
     ELSE

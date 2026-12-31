@@ -3,7 +3,8 @@ import { query } from '@/lib/db/db';
 import { authorize } from '@/lib/api/context';
 import { ok, fail, problem } from '@/lib/api/respond';
 import { requireStudentInScope } from '@/lib/api/scope';
-import { isEmailConfigured, sendMail } from '@/lib/mailer';
+import { academySignInUrl, isEmailConfigured, sendMail } from '@/lib/mailer';
+import { buildCredentialEmail } from '@/lib/credential-email';
 
 /**
  * Emails a parent their portal sign-in details (POST /guardians/send-credentials).
@@ -26,8 +27,24 @@ export async function POST(req: NextRequest) {
             return problem(context, req, 400, 'Validation Error', 'Portal URL must be an http(s) address.');
         }
 
-        const [guardian] = await query<{ guardian_id: string; first_name: string; last_name: string; org_name: string }>(
-            `SELECT g.guardian_id, g.first_name, g.last_name, o.name AS org_name
+        const [guardian] = await query<{
+            guardian_id: string;
+            first_name: string;
+            last_name: string;
+            org_name: string;
+            slug: string;
+            logo_url: string | null;
+            primary_color: string | null;
+            tagline: string | null;
+            address: string | null;
+            phone: string | null;
+        }>(
+            `SELECT g.guardian_id, g.first_name, g.last_name, o.name AS org_name, o.slug,
+                    o.branding->>'logoUrl' AS logo_url,
+                    o.branding->>'primaryColor' AS primary_color,
+                    o.branding->>'tagline' AS tagline,
+                    COALESCE(NULLIF(o.branding->>'academyAddress', ''), o.settings->>'address') AS address,
+                    COALESCE(NULLIF(o.branding->>'academyPhone', ''), o.settings->>'phone') AS phone
              FROM academics.guardians g JOIN tenant.organizations o ON o.tenant_id = g.tenant_id
              WHERE g.tenant_id = $1 AND lower(g.email) = $2 LIMIT 1`,
             [context.tenantId, to]);
@@ -48,21 +65,42 @@ export async function POST(req: NextRequest) {
         }
 
         const name = `${guardian.first_name} ${guardian.last_name}`.trim();
+        const signInUrl = portalUrl ? academySignInUrl(portalUrl, guardian.slug) : '';
+        const introText = isReset
+            ? `Your ${guardian.org_name} Parent Portal password has been reset. Your old password no longer works.`
+            : `Your ${guardian.org_name} Parent Portal account is active.`;
+        const { html, attachments } = await buildCredentialEmail({
+            recipientGreeting: `Dear ${name},`,
+            introText,
+            portalBadge: 'Parent Portal',
+            academyName: guardian.org_name,
+            tagline: guardian.tagline,
+            logoUrl: guardian.logo_url,
+            primaryColor: guardian.primary_color,
+            address: guardian.address,
+            phone: guardian.phone,
+            portalUrl: signInUrl || null,
+            portalUrlLabel: 'Portal URL',
+            email: to,
+            password: password || undefined,
+            showPasswordNotice: Boolean(password),
+        });
         await sendMail({
             to,
             subject: isReset ? `Your new ${guardian.org_name} Parent Portal password` : `Your ${guardian.org_name} Parent Portal login`,
             text: [
                 `Dear ${name},`,
                 '',
-                isReset
-                    ? `Your ${guardian.org_name} Parent Portal password has been reset. Your old password no longer works.`
-                    : `Your ${guardian.org_name} Parent Portal account is active.`,
+                introText,
                 '',
-                ...(portalUrl ? [`Portal URL : ${portalUrl}`] : []),
+                `Academy    : ${guardian.org_name}`,
+                ...(signInUrl ? [`Portal URL : ${signInUrl}`] : []),
                 `Email      : ${to}`,
                 `Password   : ${password || 'use your existing password'}`,
                 ...(password ? ['', 'Please change this password after you sign in.'] : []),
             ].join('\n'),
+            html,
+            attachments,
         });
         return ok(context, { sent: true });
     } catch (err) {

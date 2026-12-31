@@ -8,9 +8,14 @@ import { can, hashPassword, signToken, verifyPassword, verifyToken } from '../sr
 
 process.env.AUTH_SECRET ??= 'test-secret-for-session-tokens-0123456789';
 
-// Runs against a fresh in-memory PGlite database with the schema applied, or against DATABASE_URL
-// when set (each run then provisions isolated tenants and removes them afterwards).
-if (!process.env.DATABASE_URL) process.env.DATABASE_DIR = 'memory://';
+// Always a fresh in-memory PGlite database with the schema applied. A real database is used only when TEST_SHARED_DATABASE=1
+// is set on purpose: a DATABASE_URL picked up from .env (npm test loaded it) used to put test academies into the shared
+// database. With the opt-in, each run provisions isolated tenants and removes them afterwards.
+if (process.env.TEST_SHARED_DATABASE !== '1') {
+    delete process.env.DATABASE_URL;
+    process.env.DATABASE_DIR = 'memory://';
+}
+for (const k of Object.keys(process.env)) if (/^(SMTP_|MAIL_)/.test(k)) delete process.env[k]; // tests never send email
 const createdTenants: string[] = [];
 const actor = randomUUID();
 const suffix = randomUUID().slice(0, 8);
@@ -360,8 +365,17 @@ test('Self-service academy sign-up', async (t) => {
         assert.notEqual(second.slug, academy.slug);
     });
 
-    await t.test('an email that already has a sign-in is refused', async () => {
-        await assert.rejects(register(email.toUpperCase()), (err: { code?: string }) => err.code === '23505');
+    await t.test('the same email can sign up another academy: a separate owner account, the first one unchanged (045_account_contexts)', async () => {
+        const [first] = await query<{ password_hash: string }>(`SELECT password_hash FROM identity_app.users WHERE user_id = $1`, [academy.adminUserId]);
+        const another = await register(email.toUpperCase());
+        createdTenants.push(another.tenantId);
+        assert.notEqual(another.adminUserId, academy.adminUserId);
+        const [after] = await query<{ password_hash: string }>(`SELECT password_hash FROM identity_app.users WHERE user_id = $1`, [academy.adminUserId]);
+        assert.equal(after.password_hash, first.password_hash);
+        const owners = await query<{ account_tenant_id: string }>(`SELECT account_tenant_id FROM identity_app.users WHERE lower(email) = $1 ORDER BY created_at`, [email]);
+        assert.deepEqual(owners.map(o => o.account_tenant_id), [academy.tenantId, another.tenantId]);
+        // A mobile number already used still refuses a sign-up
+        await assert.rejects(register(`third.${suffix}@signup.example.com`, '+91 98400 00000'), (err: { code?: string }) => err.code === '23505');
     });
 });
 
@@ -388,10 +402,12 @@ test('Courses, subjects, tests, grading & parent portal results', async (t) => {
     const chemistry = subjects.find(s => s.name === 'Chemistry')!.subjectId;
     const test1 = await callFn<{ testId: string }>('academics.fn_test_schedule', academy.tenantId, batch.batch_id, 'Unit Test 1', 'Unit Test',
         '2026-10-20', JSON.stringify([{ subjectId: physics, maxMarks: 50 }, { subjectId: chemistry, maxMarks: 50 }]), actor);
+    // The test has taken place: it is marked completed before marks are entered (rule added after this test was written)
+    await callFn('academics.fn_test_complete', academy.tenantId, test1.testId, new Date().toISOString().slice(0, 10), actor);
 
     await t.test('marks above the maximum are rejected', async () => {
         await assert.rejects(callFn('academics.fn_test_results_save', academy.tenantId, test1.testId,
-            JSON.stringify([{ studentId: asha.studentId, subjectId: physics, marks: 51 }]), actor), { code: '22023' });
+            JSON.stringify([{ studentId: asha.studentId, subjectId: physics, marks: 51 }]), actor), { code: '22023', message: /Marks must be between 0 and 50/ });
     });
 
     await t.test('report card computes totals, percentage, grade and rank', async () => {

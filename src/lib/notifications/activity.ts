@@ -42,7 +42,7 @@ const EVENT_PAGES: Record<string, { module: NotificationModule; page: string; no
     match: { module: 'matches', page: '/dashboard/tournaments?view=matches', noun: 'Match' },
     tournament: { module: 'tournaments', page: '/dashboard/tournaments', noun: 'Tournament' },
     performance: { module: 'events', page: '/dashboard/performances', noun: 'Performance' },
-    recital: { module: 'events', page: '/dashboard/recitals', noun: 'Recital' },
+    recital: { module: 'events', page: '/dashboard/recitals', noun: 'Performance' },
     exhibition: { module: 'events', page: '/dashboard/exhibitions', noun: 'Exhibition' },
     grading: { module: 'events', page: '/dashboard/belt-grading', noun: 'Grading' },
 };
@@ -105,7 +105,9 @@ export function notifyEvent(context: RequestContext, eventId: string, change: Ev
                 break;
             case 'entries': {
                 const parts: string[] = [];
-                if (opts.added) parts.push(`${opts.added} ${opts.added === 1 ? 'athlete' : 'athletes'} added`);
+                // Athletes in sports; recitals, performances, exhibitions and gradings have participants (QA E2E-10)
+                const who = kind === 'tournament' || isMatch ? 'athlete' : 'participant';
+                if (opts.added) parts.push(`${opts.added} ${who}${opts.added === 1 ? '' : 's'} added`);
                 if (opts.removed) parts.push(`${opts.removed} removed`);
                 title = kind === 'tournament' ? 'Tournament registrations updated' : isMatch ? 'Match squad updated' : `${meta.noun} entries updated`;
                 message = `${quoted(name)}: ${parts.join(', ') || 'entries updated'}.`;
