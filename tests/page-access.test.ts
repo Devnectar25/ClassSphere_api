@@ -61,7 +61,19 @@ describe('Role & Page Access', () => {
         assert.match(r.detail, /turned off Invoices for your role/);
         assert.equal((await call('invoices', 'GET', admin)).status, 200, 'the owner is never restricted');
         const saved = (await call('page-access', 'GET', finance)).data.access;
-        assert.equal(saved.Finance['/dashboard/invoices'], 'none', 'members can read the settings (the menu uses them)');
+        assert.equal(saved.Finance['/dashboard/invoices'], 'none', 'members can read their own settings (the menu uses them)');
+    });
+
+    test('each role reads only its own restrictions; parents read none (owner QA O-23)', async () => {
+        assert.equal((await set('Staff', '/dashboard/notices', 'read')).status, 200);
+        const own = (await call('page-access', 'GET', finance)).data.access;
+        assert.deepEqual(Object.keys(own), ['Finance'], 'Finance does not see the other roles');
+        assert.equal((await call('page-access', 'GET', instructor)).data.access.Staff, undefined);
+        assert.ok((await call('page-access', 'GET', admin)).data.access.Staff, 'the owner sees every role');
+        assert.ok((await call('page-access', 'GET', manager)).data.access.Finance, 'a branch manager (Staff page) sees every role');
+        const parent = await member('Guardian');
+        assert.equal((await call('page-access', 'GET', parent)).status, 403);
+        assert.equal((await call('page-access', 'PUT', admin, { role: 'Staff', reset: true })).status, 200);
     });
 
     test('"View only" lets the role read but refuses changes', async () => {
