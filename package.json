@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev -p 4000",
-    "build": "next build",
+    "build": "next build --webpack",
     "start": "next start -p 4000",
     "lint": "eslint",
     "db:migrate": "node --env-file-if-exists=.env --experimental-strip-types --no-warnings database/migrate.ts",
